@@ -17,6 +17,9 @@ reward_manager:
   _target_: verl.workers.config.reward.RewardManagerConfig
   source: register
   name: naive
+  # Preserve the historical text-reward behavior. Token-domain tasks such as
+  # DPLM2 override this to false so generated special tokens reach compute_score.
+  skip_special_tokens: true
   module:
     _target_: verl.trainer.config.config.ModuleConfig
     path: null

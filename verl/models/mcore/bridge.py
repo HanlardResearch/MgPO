@@ -13,11 +13,109 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from verl.models.mcore.megatron_bridge_patch import apply_megatron_bridge_memory_patches
+
+
+def _patch_megatron_core_compat() -> None:
+    """Patch symbols expected by NVIDIA Megatron-Bridge on older MCore builds.
+
+    The worker image used by the native GRPO jobs currently ships a
+    ModelScope Megatron-Core build that predates two small compatibility APIs
+    imported by megatron-bridge 0.4.x.  Keep the patch local to the Bridge
+    adapter so newer MCore releases are left untouched.  This is deliberately
+    done before importing ``megatron.bridge`` because the missing symbols are
+    imported at module import time.
+    """
+    import os
+    from dataclasses import dataclass
+
+    import torch
+
+    try:
+        import megatron.core._rank_utils as rank_utils
+
+        if not hasattr(rank_utils, "safe_get_world_size"):
+
+            def safe_get_world_size(group=None):
+                if torch.distributed.is_available() and torch.distributed.is_initialized():
+                    return torch.distributed.get_world_size(group)
+                return int(os.environ.get("WORLD_SIZE", "1"))
+
+            rank_utils.safe_get_world_size = safe_get_world_size
+    except ImportError:
+        # The import below will provide the useful original error if MCore is
+        # not installed at all.
+        pass
+
+    # MCore moved this module from ``ssm`` to ``models.hybrid``.  Bridge 0.4.x
+    # still imports the former path, so patch whichever one is present.
+    for module_name in (
+        "megatron.core.ssm.mamba_hybrid_layer_allocation",
+        "megatron.core.models.hybrid.hybrid_layer_allocation",
+    ):
+        try:
+            allocation = __import__(module_name, fromlist=["*"])
+        except ImportError:
+            continue
+
+        symbols = getattr(allocation, "Symbols", None)
+        if symbols is not None and not hasattr(symbols, "MTP_SEPARATOR"):
+            symbols.MTP_SEPARATOR = "/"
+
+        if hasattr(allocation, "parse_hybrid_pattern"):
+            continue
+
+        valid_layers = set()
+        if symbols is not None:
+            valid_layers.update(getattr(symbols, "VALID_LAYERS", set()))
+            valid_layers.update(getattr(symbols, "VALID", set()))
+            for name in ("MAMBA", "GDN", "ATTENTION", "DS_ATTENTION", "MLA", "MLP", "MOE"):
+                value = getattr(symbols, name, None)
+                if value is not None:
+                    valid_layers.add(value)
+        if not valid_layers:
+            valid_layers = {"M", "G", "*", "D", "+", "-", "E"}
+
+        @dataclass
+        class ParsedHybridPattern:
+            main_pattern: str | None
+            mtp_pattern: str | None
+            mtp_num_depths: int
+
+        def parse_hybrid_pattern(pattern):
+            if pattern is None:
+                return ParsedHybridPattern(None, None, 0)
+            parts = str(pattern).split("/")
+            main_pattern = parts[0]
+            for char in main_pattern.replace("|", ""):
+                if char not in valid_layers:
+                    raise ValueError(f"Invalid hybrid layer symbol {char!r} in main pattern")
+            if len(parts) == 1 or not any(parts[1:]):
+                return ParsedHybridPattern(main_pattern or None, None, 0)
+            mtp_pattern = parts[1]
+            if any(part != mtp_pattern for part in parts[2:]):
+                raise ValueError("All MTP patterns must be identical")
+            if "|" in mtp_pattern or any(char not in valid_layers for char in mtp_pattern):
+                raise ValueError(f"Invalid MTP hybrid layer pattern: {mtp_pattern!r}")
+            return ParsedHybridPattern(main_pattern or None, mtp_pattern, len(parts) - 1)
+
+        allocation.parse_hybrid_pattern = parse_hybrid_pattern
+
+
+_patch_megatron_core_compat()
+
 try:
     from megatron.bridge import AutoBridge
 except ImportError:
     print("Megatron-Bridge package not found. Please install Megatron-Bridge with `pip install megatron-bridge`")
     raise
+
+# Megatron-Bridge 0.4.x rejects valid Qwen3.5 layouts where TP is larger than
+# the GQA query-group count (for example, num_query_groups=4 with TP=8).
+# Apply the repository-side compatibility patch after Bridge is importable and
+# before any provider is finalized.  This is persistent across fresh rjob
+# replicas because it lives in the mounted verl source tree, not site-packages.
+apply_megatron_bridge_memory_patches()
 
 # Megatron-Bridge >= v0.5.0 exposes these symbols in train_utils.
 # Megatron-Bridge <  v0.5.0 does not, so we fall back to local implementations.

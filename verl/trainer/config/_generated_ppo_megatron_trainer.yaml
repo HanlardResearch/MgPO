@@ -321,6 +321,7 @@ actor_rollout_ref:
     dtype: bfloat16
     gpu_memory_utilization: 0.5
     ignore_eos: false
+    eos_token_id: null
     enforce_eager: false
     cudagraph_capture_sizes: null
     free_cache_engine: true
@@ -989,6 +990,7 @@ trainer:
   - wandb
   log_val_generations: 0
   rollout_data_dir: null
+  mgpo_raw_anchor_data_dir: null
   validation_data_dir: null
   nnodes: 1
   n_gpus_per_node: 8

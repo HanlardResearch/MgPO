@@ -187,6 +187,8 @@ class RolloutConfig(BaseConfig):
     ignore_eos: bool = False
     enforce_eager: bool = False
     cudagraph_capture_sizes: Optional[list] = None
+    # Optional EOS override for checkpoints with inconsistent tokenizer metadata.
+    eos_token_id: Optional[int] = None
     free_cache_engine: bool = True
     data_parallel_size: int = 1
     expert_parallel_size: int = 1

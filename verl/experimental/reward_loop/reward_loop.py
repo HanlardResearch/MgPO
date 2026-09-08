@@ -106,16 +106,74 @@ class RewardLoopWorker:
         -> rm is genrm: raise error (user-costomized reward func must be provided)
     """
 
-    def __init__(self, config: DictConfig, reward_router_address: str = None):
+    def __init__(
+        self,
+        config: DictConfig,
+        reward_router_address: str = None,
+        worker_index: int = 0,
+        reward_gpu_index: int | None = None,
+    ):
         """
         Args:
             config: DictConfig, the config for reward loop worker.
             reward_router_address: str, the address of reward router.
+            worker_index: global worker index.
+            reward_gpu_index: GPU slot within the actor's affinity node.  The
+                driver computes this separately from worker_index because
+                workers are assigned to nodes in round-robin order.
         """
         self.config = config
         self.reward_router_address = reward_router_address
+        self.worker_index = worker_index
+        self.reward_gpu_index = reward_gpu_index
+        self._assign_custom_reward_device()
         self._init_reward_fn()
         self.loop = get_event_loop()
+
+    def _assign_custom_reward_device(self) -> None:
+        """Pin CUDA-backed custom rewards round-robin across visible GPUs.
+
+        Reward actors do not request Ray GPU resources because they are
+        colocated with rollout/training actors.  Without an explicit device,
+        every DPLM structural decoder calls ``.cuda()`` on physical GPU 0,
+        creating both a large memory imbalance and an OOM hazard.  This is
+        opt-in so generic CPU-only reward functions retain upstream behavior.
+        """
+        if os.environ.get("VERL_DISTRIBUTE_CUSTOM_REWARD_GPUS", "0") != "1":
+            return
+        try:
+            import torch
+
+            device_count = torch.cuda.device_count()
+            if device_count <= 0:
+                logger.warning("custom reward GPU distribution requested, but CUDA is unavailable")
+                return
+            reward_torch_threads = max(
+                1, int(os.environ.get("VERL_CUSTOM_REWARD_TORCH_THREADS", "1"))
+            )
+            torch.set_num_threads(reward_torch_threads)
+            # worker_index is global and node assignment is round-robin.  For
+            # 4 nodes, indices 0,4,8,... share one node; using worker_index % 8
+            # would therefore concentrate actors on only two GPUs per node.
+            # reward_gpu_index is the local slot (0..7) assigned by the driver.
+            device_index = (
+                self.reward_gpu_index % device_count
+                if self.reward_gpu_index is not None
+                else self.worker_index % device_count
+            )
+            torch.cuda.set_device(device_index)
+            os.environ["DPLM2_REWARD_DEVICE"] = f"cuda:{device_index}"
+            logger.warning(
+                "reward_loop_worker_%d assigned custom reward to cuda:%d "
+                "(%d visible GPUs, torch_threads=%d)",
+                self.worker_index,
+                device_index,
+                device_count,
+                reward_torch_threads,
+            )
+        except Exception:
+            logger.exception("failed to assign custom reward CUDA device")
+            raise
 
     def _init_reward_fn(self):
         input_tokenizer_path = self.config.actor_rollout_ref.model.tokenizer_path
@@ -136,6 +194,10 @@ class RewardLoopWorker:
         )
 
     async def compute_score_batch(self, data: DataProto) -> list[dict]:
+        if self.config.reward.custom_reward_function.path is not None and hasattr(
+            self.reward_manager, "run_batch"
+        ):
+            return await self.reward_manager.run_batch(data)
         tasks = []
         for i in range(len(data)):
             tasks.append(asyncio.create_task(self.compute_score(data[i : i + 1])))
@@ -330,6 +392,10 @@ class RewardLoopManager:
             # Round-robin scheduling over the all nodes
             node_id = node_ids[i % len(node_ids)]
 
+            # NodeAffinity below uses node_id = i % len(node_ids).  Compute a
+            # second index that advances once per full node round so each node
+            # receives local GPU slots 0,1,...,device_count-1.
+            local_gpu_index = i // len(node_ids)
             self.reward_loop_workers.append(
                 self.reward_loop_workers_class.options(
                     name=f"reward_loop_worker_{i}",
@@ -337,7 +403,7 @@ class RewardLoopManager:
                         node_id=node_id,
                         soft=True,
                     ),
-                ).remote(self.config, self.reward_router_address)
+                ).remote(self.config, self.reward_router_address, i, local_gpu_index)
             )
 
     def compute_rm_score(self, data: DataProto) -> DataProto:

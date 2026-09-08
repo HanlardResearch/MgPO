@@ -403,7 +403,16 @@ def make_megatron_module(
             except ImportError:
                 ddp_config = None
                 if wrap_config.wrap_with_ddp and not layer_wise_ddp:
-                    from megatron.bridge.training.config import DistributedDataParallelConfig
+                    # Bridge 0.4.x's deferred config imports the standalone
+                    # ``megatron.training`` package, which is not shipped in
+                    # the ModelScope MCore-only worker image.  The provider
+                    # API accepts the core config directly, so use it as the
+                    # compatibility fallback.  Newer Bridge releases still
+                    # take their own subclass above when available.
+                    try:
+                        from megatron.bridge.training.config import DistributedDataParallelConfig
+                    except (ImportError, ModuleNotFoundError):
+                        from megatron.core.distributed import DistributedDataParallelConfig
 
                     ddp_config_dict = {
                         "use_distributed_optimizer": wrap_config.use_distributed_optimizer,
@@ -417,7 +426,11 @@ def make_megatron_module(
                     if override_ddp_config is not None:
                         ddp_config_dict.update(override_ddp_config)
                     ddp_config = DistributedDataParallelConfig(**ddp_config_dict)
-                    ddp_config.finalize()
+                    # Bridge's deferred subclass exposes ``finalize``;
+                    # MCore's native dataclass finalizes in ``__post_init__``
+                    # and has no such method.
+                    if hasattr(ddp_config, "finalize"):
+                        ddp_config.finalize()
 
             # Now call provide_distributed_model with all hooks registered
             # Hooks will be applied automatically before DDP wrapping
@@ -1806,8 +1819,8 @@ def check_mtp_config(model_config: HFModelConfig, engine_config: McoreEngineConf
     Check and configure MTP (Multi-Token Prediction) settings.
 
     Cases:
-        - mtp.enable == False and no MTP layers: force provider MTP config to None
-        - mtp.enable == False and has MTP layers: clear HF MTP fields and force provider MTP config to None
+        - mtp.enable == False and no MTP layers: force provider MTP config to 0
+        - mtp.enable == False and has MTP layers: clear HF MTP fields and force provider MTP config to 0
         - mtp.enable == True and no MTP layers: raise ValueError
         - mtp.enable == True and has MTP layers: configure override_transformer_config
     """
@@ -1821,7 +1834,16 @@ def check_mtp_config(model_config: HFModelConfig, engine_config: McoreEngineConf
 
         # The non-vanilla Megatron-Bridge path reloads the HF config from local_path.
         # Force the provider override so MTP remains disabled after that reload.
-        engine_config.override_transformer_config["mtp_num_layers"] = None
+        # ``None`` is treated as "not supplied" by some Megatron-Bridge
+        # versions.  In particular, Bridge 0.4.x drops a None-valued
+        # override, then restores the provider's model-specific default (the
+        # Qwen checkpoints used by this launcher advertise one MTP layer).
+        # MCore's GPTModel._postprocess tests ``is not None`` and therefore
+        # crashes on labels=None during inference when that default survives.
+        # Zero is an explicit, portable way to disable MTP: model
+        # initializers skip constructing MTP blocks and our postprocess patch
+        # handles the corresponding MCore API safely.
+        engine_config.override_transformer_config["mtp_num_layers"] = 0
         engine_config.override_transformer_config.pop("mtp_loss_scaling_factor", None)
         return
 

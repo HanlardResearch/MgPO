@@ -239,3 +239,45 @@ def test_force_group_size_1_unchanged():
     # All samples covered exactly once.
     all_indices = [idx for indices in batch_idx_list for idx in indices]
     assert sorted(all_indices) == list(range(len(seq_lens)))
+
+
+def test_dynamic_batch_respects_per_gpu_sample_cap_one():
+    """A large token budget must not merge MGPO rows when per-GPU batch size is one."""
+    seq_lens = [16, 32, 128, 512]
+    batch = _make_batch(seq_lens, force_group_size=1, max_token_len_per_gpu=65536)
+    tu.assign_non_tensor_data(batch, "micro_batch_size_per_gpu", 1)
+
+    micro_batches, batch_idx_list = prepare_micro_batches(batch)
+
+    assert [len(micro_batch) for micro_batch in micro_batches] == [1, 1, 1, 1]
+    assert sorted(index for indices in batch_idx_list for index in indices) == list(range(len(seq_lens)))
+
+
+def test_dynamic_batch_sample_cap_preserves_forced_groups():
+    """The hard sample cap and force_group_size operate together without splitting groups."""
+    seq_lens = [32] * 8
+    batch = _make_batch(seq_lens, force_group_size=2, max_token_len_per_gpu=65536)
+    tu.assign_non_tensor_data(batch, "micro_batch_size_per_gpu", 4)
+
+    micro_batches, batch_idx_list = prepare_micro_batches(batch)
+
+    assert all(len(micro_batch) <= 4 for micro_batch in micro_batches)
+    _verify_group_integrity(batch_idx_list, force_group_size=2, batch_size=len(seq_lens))
+
+
+def test_dynamic_batch_singleton_mrope_reuses_original_batch():
+    """Do not rebuild a one-row mRoPE jagged TensorDict for MGPO cap-one forwards."""
+    input_ids = tu.nested_tensor_from_tensor_list([torch.arange(16)])
+    position_ids = tu.nested_tensor_from_tensor_list([torch.arange(16).expand(4, 16)], ragged_idx=2)
+    batch = tu.get_tensordict({"input_ids": input_ids, "position_ids": position_ids})
+    tu.assign_non_tensor_data(batch, "use_dynamic_bsz", True)
+    tu.assign_non_tensor_data(batch, "sp_size", 1)
+    tu.assign_non_tensor_data(batch, "force_group_size", 1)
+    tu.assign_non_tensor_data(batch, "max_token_len_per_gpu", 65536)
+    tu.assign_non_tensor_data(batch, "micro_batch_size_per_gpu", 1)
+
+    micro_batches, batch_idx_list = prepare_micro_batches(batch)
+
+    assert batch_idx_list == [[0]]
+    assert micro_batches[0] is batch
+    assert micro_batches[0]["position_ids"]._ragged_idx == 2

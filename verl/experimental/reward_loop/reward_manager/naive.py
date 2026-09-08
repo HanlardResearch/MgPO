@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import inspect
 
 from verl import DataProto
@@ -28,8 +29,11 @@ class NaiveRewardManager(RewardManagerBase):
         super().__init__(config, tokenizer, compute_score)
         self.compute_score = compute_score or default_compute_score
         self.is_async_reward_score = inspect.iscoroutinefunction(self.compute_score)
+        self.compute_score_batch = getattr(self.compute_score, "compute_batch", None)
+        self.is_async_batch_reward_score = inspect.iscoroutinefunction(self.compute_score_batch)
         self.reward_router_address = reward_router_address
         self.reward_model_tokenizer = reward_model_tokenizer
+        self.skip_special_tokens = config.reward.reward_manager.skip_special_tokens
 
     async def run_single(self, data: DataProto) -> dict:
         data = data[-1:]  # for multi-sequence outputs, we only compute reward based on the last sequence
@@ -52,7 +56,11 @@ class NaiveRewardManager(RewardManagerBase):
         extra_info["rollout_reward_scores"] = rollout_reward_scores
 
         response_str = await self.loop.run_in_executor(
-            None, lambda: self.tokenizer.decode(valid_response_ids, skip_special_tokens=True)
+            None,
+            lambda: self.tokenizer.decode(
+                valid_response_ids,
+                skip_special_tokens=self.skip_special_tokens,
+            ),
         )
 
         extra_reward_kwargs = (
@@ -97,3 +105,61 @@ class NaiveRewardManager(RewardManagerBase):
         reward = score
 
         return {"reward_score": reward, "reward_extra_info": reward_extra_info}
+
+    async def run_batch(self, data: DataProto) -> list[dict]:
+        """Score a chunk with an optional vectorized custom reward function."""
+        if self.compute_score_batch is None:
+            return await asyncio.gather(*(self.run_single(data[i : i + 1]) for i in range(len(data))))
+
+        data_sources = []
+        ground_truths = []
+        extra_infos = []
+        decode_tasks = []
+        for i in range(len(data)):
+            data_item = data[i]
+            response_ids = data_item.batch["responses"]
+            response_length = response_ids.shape[-1]
+            valid_response_length = int(data_item.batch["attention_mask"][-response_length:].sum().item())
+            valid_response_ids = response_ids[:valid_response_length]
+            decode_tasks.append(
+                self.loop.run_in_executor(
+                    None,
+                    lambda ids=valid_response_ids: self.tokenizer.decode(
+                        ids, skip_special_tokens=self.skip_special_tokens
+                    ),
+                )
+            )
+            data_sources.append(data_item.non_tensor_batch["data_source"])
+            ground_truths.append(data_item.non_tensor_batch["reward_model"]["ground_truth"])
+            extra_info = dict(data_item.non_tensor_batch.get("extra_info", {}))
+            tool_extra_fields = data_item.non_tensor_batch.get("tool_extra_fields", None)
+            if tool_extra_fields is not None:
+                extra_info.update(tool_extra_fields.items())
+            extra_info["num_turns"] = data_item.non_tensor_batch.get("__num_turns__", None)
+            extra_info["rollout_reward_scores"] = data_item.non_tensor_batch.get("reward_scores", {})
+            extra_infos.append(extra_info)
+
+        response_strs = await asyncio.gather(*decode_tasks)
+        kwargs = {
+            "data_source": data_sources,
+            "solution_str": response_strs,
+            "ground_truth": ground_truths,
+            "extra_info": extra_infos,
+        }
+        if self.is_async_batch_reward_score:
+            results = await self.compute_score_batch(**kwargs)
+        else:
+            results = await self.loop.run_in_executor(None, lambda: self.compute_score_batch(**kwargs))
+
+        if len(results) != len(data):
+            raise ValueError(f"batched reward returned {len(results)} results for {len(data)} samples")
+        outputs = []
+        for result in results:
+            if isinstance(result, dict):
+                score = result["score"]
+                reward_extra_info = dict(result)
+            else:
+                score = result
+                reward_extra_info = {"acc": score}
+            outputs.append({"reward_score": score, "reward_extra_info": reward_extra_info})
+        return outputs

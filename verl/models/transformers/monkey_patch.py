@@ -15,6 +15,7 @@
 Apply monkey-patch function to models
 """
 
+import os
 import sys
 from types import SimpleNamespace
 from typing import Optional
@@ -267,7 +268,7 @@ def patch_forward_with_backends(
 
         forward_with_torch_backend_function = forward_with_torch_backend
         forward_with_triton_backend_function = forward_with_triton_backend
-    elif model.config.model_type in ["qwen3_5", "qwen3_5_moe"]:
+    elif model.config.model_type in ["qwen3_5", "qwen3_5_moe"] and os.getenv("VERL_QWEN35_NATIVE", "0") != "1":
         from verl.models.transformers.qwen3_5 import forward_with_torch_backend, forward_with_triton_backend
 
         forward_with_torch_backend_function = forward_with_torch_backend
@@ -494,7 +495,7 @@ def apply_monkey_patch(
             print("Not support fused kernels for KimiVL")
 
         return
-    elif model.config.model_type in ["qwen3_5", "qwen3_5_moe"]:
+    elif model.config.model_type in ["qwen3_5", "qwen3_5_moe"] and os.getenv("VERL_QWEN35_NATIVE", "0") != "1":
         # Step 1: patch model to support image-text mixed data
         from transformers.models.qwen3_5.modeling_qwen3_5 import (
             Qwen3_5DecoderLayer,

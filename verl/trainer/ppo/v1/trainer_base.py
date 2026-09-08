@@ -1213,7 +1213,9 @@ class PPOTrainer(ABC):
 
             uids = data.pop("uid").tolist()
             inputs = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in data["prompts"]]
-            outputs = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in data["responses"]]
+            # Preserve C5/C5P structural/confidence tokens in persisted V1
+            # rollout artifacts; these tokens are part of the reward grammar.
+            outputs = [self.tokenizer.decode(ids, skip_special_tokens=False) for ids in data["responses"]]
             scores = data["rm_scores"].sum(dim=1).tolist()
 
             reward_model = data.pop("reward_model", None)

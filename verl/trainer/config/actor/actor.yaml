@@ -57,8 +57,14 @@ policy_loss:
   # # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
   _target_: verl.workers.config.PolicyLossConfig
 
-  # Loss function mode: vanilla / clip-cov / kl-cov /gpg from https://arxiv.org/abs/2505.22617
+  # Loss function mode: vanilla / topr / clip-cov / kl-cov / gpg from https://arxiv.org/abs/2505.22617
   loss_mode: "vanilla"
+
+  # Positive-only C5P mutant SFT coefficient used by loss_mode=mupo_sft.
+  mupo_mutant_loss_weight: 0.003
+
+  # Maximum absolute MuPO anchor log importance ratio before exponentiation.
+  mupo_ratio_log_cap: 4.0
 
   # Ratio of tokens to be clipped for clip-cov loss
   clip_cov_ratio: 0.0002

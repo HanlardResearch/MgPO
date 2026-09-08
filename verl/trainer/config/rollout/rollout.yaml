@@ -48,6 +48,9 @@ gpu_memory_utilization: 0.5
 # Whether to ignore EOS and continue generating after EOS is hit.
 ignore_eos: False
 
+# Optional EOS override for exported checkpoints with inconsistent tokenizer metadata.
+eos_token_id: null
+
 # Whether to disable CUDA graph. Default False to best performance.
 enforce_eager: False
 

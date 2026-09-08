@@ -1,0 +1,13 @@
+# Development image overlay for verl + MUPO.
+# Build from the pinned upstream development image once the compute registry is
+# available; this avoids duplicating the CUDA/vLLM toolchain in this project.
+FROM verlai/verl:vllm024.dev2
+
+WORKDIR /workspace/verl-mupo
+COPY . /workspace/verl-mupo
+
+RUN python -m pip install --no-cache-dir -e . \
+    && python -m pip install --no-cache-dir -r requirements-mupo.txt
+
+ENV PYTHONPATH=/workspace/verl-mupo:${PYTHONPATH}
+CMD ["python", "-c", "import verl; print(verl.__version__)"]

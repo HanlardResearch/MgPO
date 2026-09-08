@@ -17,7 +17,7 @@ from typing import Any, Optional
 
 from verl.base_config import BaseConfig
 
-__all__ = ["AlgoConfig", "FilterGroupsConfig", "KLControlConfig", "RolloutCorrectionConfig"]
+__all__ = ["AlgoConfig", "FilterGroupsConfig", "KLControlConfig", "MuPOConfig", "RolloutCorrectionConfig"]
 
 
 @dataclass
@@ -57,6 +57,53 @@ class FilterGroupsConfig(BaseConfig):
     metric: Optional[str] = None
     max_num_gen_batches: int = 0
     max_inflight_gen_batches: int = 1
+
+
+@dataclass
+class MuPOConfig(BaseConfig):
+    """Configuration for the optional mutation/projection branch.
+
+    The defaults are deliberately inert: existing verl GRPO runs remain
+    unchanged unless ``enabled`` is explicitly set.  ``anchor_only`` keeps
+    mutated children out of the GRPO baseline and policy-gradient loss; this
+    is the statistically safe first milestone for off-policy mutation data.
+    """
+
+    enabled: bool = False
+    objective: str = "anchor_only"
+    strategy: str = "standard_ga"
+    anchor_only: bool = True
+    children_per_group: int = 0
+    response_mutation_enabled: bool = True
+    mutation_rate: float = 0.05
+    vocabulary_size: int = 8192
+    seed: int = 0
+    mutant_sft_weight: float = 0.0
+    evolution_generations: int = 8
+    candidate_pool_size: int = 64
+    quality_slots: int = 6
+    quality_slack_start: float = 0.09
+    quality_slack_end: float = 0.02
+    initial_mean_slack: float = 0.02
+    sequential_quality_slack: float = 0.03
+    sequential_novelty_margin: float = 0.002
+    sequential_archive_add_margin: float = 0.01
+    sequential_max_archive_size: int = 64
+    mutant_baseline: str = "top25"
+    mutant_sft_loss_weight: float = 0.003
+    mgpo_generations: int = 7
+    mgpo_mutants_per_generation: int = 8
+    mgpo_candidate_pool_size: int = 64
+    mgpo_quality_slots: int = 6
+    mgpo_quality_slack_start: float = 0.09
+    mgpo_quality_slack_end: float = 0.02
+    mgpo_initial_mean_slack: float = 0.02
+    mgpo_num_groups: int = 3
+    mgpo_samples_per_group: int = 8
+    mgpo_group_weight_floor: float = 0.2
+    mgpo_median_pseudo_ratio: float = 0.5
+    mgpo_use_pseudo_importance: bool = False
+    mgpo_advantage_epsilon: float = 1e-4
 
 
 @dataclass
@@ -670,3 +717,5 @@ class AlgoConfig(BaseConfig):
     # gdpo_reward_weights: per-dimension weights for aggregation (default: equal weights).
     gdpo_reward_keys: Optional[list[str]] = None
     gdpo_reward_weights: Optional[list[float]] = None
+    # Optional MuPO mutation branch. Disabled by default for compatibility.
+    mupo: MuPOConfig = field(default_factory=MuPOConfig)

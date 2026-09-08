@@ -66,11 +66,17 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     config.global_batch_info["batch_num_tokens"] = data["batch_num_tokens"]
     config.global_batch_info["global_batch_size"] = data["global_batch_size"]
     config.global_batch_info["loss_scale_factor"] = config.loss_scale_factor
+    loss_mode = config.policy_loss.get("loss_mode", "vanilla")
 
     # assumes that if any of the global batch info is set, the policy_loss_fn will
     # normalize using dp_size/global_bsz/global_token; in this case, metric aggregation should be SUM
     # to reflect the mean loss over the global batch
-    if (
+    if loss_mode in {"mupo_sft", "topr"}:
+        # mupo_sft and TOPR return already-normalized sequence-level losses;
+        # summing these values over gradient accumulation steps would make the
+        # reported loss depend on the number of micro-batches.
+        metric_aggregation = AggregationType.MEAN
+    elif (
         data["dp_size"] > 1
         or data["batch_num_tokens"] is not None
         or data["global_batch_size"] is not None
@@ -88,9 +94,25 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         fields.append("rollout_is_weights")
     if "ref_log_prob" in data:
         fields.append("ref_log_prob")
+    if "mgpo_is_mutant" in data:
+        fields.append("mgpo_is_mutant")
+        if "mgpo_is_padding" in data:
+            fields.append("mgpo_is_padding")
+    if "mupo_is_mutant" in data:
+        fields.extend(["mupo_is_mutant", "mupo_sft_weight"])
+        if "mupo_is_padding" in data:
+            fields.append("mupo_is_padding")
     data = data.select(*fields).to_padded_tensor()
 
     response_mask = data["response_mask"].to(bool)
+    # A skipped prompt retains fixed actor-batch cardinality using explicit
+    # no-op padding rows.  Mask those rows from every trainable term (policy,
+    # SFT, KL and entropy); they exist only to preserve mini-batch/DP boundaries
+    # and must never become surrogate examples from this or the next step.
+    if "mgpo_is_padding" in data:
+        response_mask = response_mask & ~data["mgpo_is_padding"].to(torch.bool).reshape(-1, 1)
+    if "mupo_is_padding" in data:
+        response_mask = response_mask & ~data["mupo_is_padding"].to(torch.bool).reshape(-1, 1)
     # compute policy loss
     old_log_prob = data["old_log_probs"]
     advantages = data["advantages"]
@@ -98,9 +120,13 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
 
     loss_agg_mode = config.loss_agg_mode
 
-    loss_mode = config.policy_loss.get("loss_mode", "vanilla")
-
     policy_loss_fn = get_policy_loss_fn(loss_mode)
+    policy_loss_kwargs = {}
+    if loss_mode == "mgpo":
+        policy_loss_kwargs["is_mutant"] = data["mgpo_is_mutant"]
+    elif loss_mode == "mupo_sft":
+        policy_loss_kwargs["is_mutant"] = data["mupo_is_mutant"]
+        policy_loss_kwargs["mutant_sft_weight"] = data["mupo_sft_weight"]
     pg_loss, pg_metrics = policy_loss_fn(
         old_log_prob=old_log_prob,
         log_prob=log_prob,
@@ -109,6 +135,7 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         loss_agg_mode=loss_agg_mode,
         config=config,
         rollout_is_weights=rollout_is_weights,
+        **policy_loss_kwargs,
     )
 
     # AggregationType.MEAN for pg metrics: assumes policy_loss_fn normalizes by local_bsz/local_tokens
@@ -133,9 +160,12 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         ref_log_prob = data["ref_log_prob"]
         # compute kl loss
         kld = kl_penalty(logprob=log_prob, ref_logprob=ref_log_prob, kl_penalty=config.kl_loss_type)
-        kl_loss = agg_loss(
-            loss_mat=kld, loss_mask=response_mask, loss_agg_mode=config.loss_agg_mode, **config.global_batch_info
-        )
+        kl_mask = response_mask
+        if loss_mode in {"mgpo", "mupo_sft"}:
+            mutant_field = "mgpo_is_mutant" if loss_mode == "mgpo" else "mupo_is_mutant"
+            kl_mask = response_mask & ~data[mutant_field].to(torch.bool).reshape(-1, 1)
+        kl_loss = agg_loss(loss_mat=kld, loss_mask=kl_mask, loss_agg_mode=config.loss_agg_mode,
+                           **config.global_batch_info)
 
         policy_loss += kl_loss * config.kl_loss_coef
         metrics["kl_loss"] = Metric(value=kl_loss, aggregation=metric_aggregation)

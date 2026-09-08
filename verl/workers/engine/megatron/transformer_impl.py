@@ -372,6 +372,15 @@ class MegatronEngine(BaseEngine):
                 csa_compress_ratios = getattr(provider, "csa_compress_ratios", None)
                 if csa_compress_ratios is not None:
                     provider_overrides["csa_compress_ratios"] = csa_compress_ratios[: provider.num_layers]
+            # Some Megatron-Bridge releases (notably 0.4.x, which is used by
+            # the Python 3.11 worker image) expose a non-zero default
+            # ``mtp_num_layers`` even when the HF checkpoint has MTP disabled.
+            # Leaving that default creates an extra MTP block and makes the
+            # HF weight mapping fail with missing ``mtp.*`` tensors.  The
+            # engine's MTP config is authoritative, so explicitly disable the
+            # provider-side default whenever MTP is not requested.
+            elif not self.model_config.mtp.enable and getattr(provider, "mtp_num_layers", 0):
+                provider_overrides["mtp_num_layers"] = 0
             if self.enable_routing_replay:
                 if hasattr(provider, "moe_enable_routing_replay"):
                     provider_overrides["moe_enable_routing_replay"] = True
@@ -580,10 +589,16 @@ class MegatronEngine(BaseEngine):
 
         if self.model_config.mtp.enable:
             patch_engine_mtp(self.module, self.model_config)
-        elif (
-            self.engine_config.forward_only
-            and self.engine_config.override_transformer_config.get("mtp_num_layers") == 0
-        ):
+        else:
+            # MCore 0.16 checks ``mtp_num_layers is not None`` before it
+            # checks whether the count is positive.  Consequently a config
+            # value of 0 still enters its MTP postprocess path and calls
+            # ``labels.clone()``; log-prob inference passes labels=None and
+            # fails there.  The forward-only condition that used to guard
+            # this patch was insufficient: an actor engine is initialized for
+            # training (forward_only=False), but invokes forward_only=True at
+            # runtime for compute_log_prob.  Install the compatible
+            # postprocess on every non-MTP engine, including the actor.
             from verl.models.mcore.mtp_patch import patch_postprocess
 
             for model in self.module:

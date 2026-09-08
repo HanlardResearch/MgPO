@@ -42,11 +42,15 @@ class RewardManagerConfig(BaseConfig):
             - When ``source`` is ``"importlib"``, the name is used in ``getattr(module, name)``,
                 e.g., ``"DAPORewardManager"``.
         module (ModuleConfig, optional): Optional configuration for the external module defining the reward manager,
+        skip_special_tokens (bool): Whether tokenizer decoding removes special tokens before rule-based scoring.
+            Disable this for token-domain rewards such as DPLM2, where the generated symbols are registered as
+            tokenizer special tokens. Default: ``True``.
     """
 
     source: str = "register"
     name: str = "naive"
     module: Optional[ModuleConfig] = field(default_factory=ModuleConfig)
+    skip_special_tokens: bool = True
 
     def __post_init__(self):
         super().__post_init__()

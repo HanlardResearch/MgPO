@@ -1,0 +1,11 @@
+# Lightweight additions for the first MUPO milestone.
+# verl's core dependencies remain in requirements.txt.
+tensordict==0.10.0
+codetiming>=1.4.0
+dill
+pylatexenc
+tensorboard
+torchdata
+TransferQueue==0.1.8
+pytest>=8.0
+ruff>=0.9

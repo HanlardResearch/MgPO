@@ -104,6 +104,9 @@ def prepare_micro_batches(
     sp_size = tu.get_non_tensor_data(data=data, key="sp_size", default=1)
 
     force_group_size = tu.get_non_tensor_data(data=data, key="force_group_size", default=1)
+    micro_batch_size_per_gpu = tu.get_non_tensor_data(
+        data=data, key="micro_batch_size_per_gpu", default=None
+    )
 
     if use_dynamic_bsz:
         assert "max_token_len_per_gpu" in data.keys(), "max_token_len_per_gpu must be set when use_dynamic_bsz is True"
@@ -118,10 +121,12 @@ def prepare_micro_batches(
             min_num_micro_batch=min_num_micro_batch,
             use_dynamic_bsz_balance=use_dynamic_bsz_balance,
             force_group_size=force_group_size,
+            max_samples_per_micro_batch=micro_batch_size_per_gpu,
         )
     else:
         total_data_size = len(data)
-        micro_batch_size_per_gpu = data["micro_batch_size_per_gpu"]
+        if micro_batch_size_per_gpu is None:
+            micro_batch_size_per_gpu = data["micro_batch_size_per_gpu"]
         assert total_data_size % (force_group_size * micro_batch_size_per_gpu) == 0, (
             "data size must be divisible by force_group_size * micro_batch_size_per_gpu"
         )

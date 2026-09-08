@@ -1,0 +1,314 @@
+"""C5P reward adapter for Verl.
+
+Mirrors the Swift MuPO configuration:
+token_acc*0.20 + lddt_ca*0.10 + tm_align*1.00 + format*0.00.
+Structural scorers are loaded from ``DPLM2_REWARD_PLUGIN_DIR`` and all
+components are returned for W&B logging by NaiveRewardManager.
+"""
+from __future__ import annotations
+
+import importlib.util
+import os
+import re
+import sys
+import threading
+from collections import Counter
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+STRUCT_RE = re.compile(r"<protein_structure>(.*?)</protein_structure>", re.S)
+DPLM2_RE = re.compile(r"<dplm2_([0-9]{4})>")
+DEFAULT_WEIGHTS = {"token_acc": 0.20, "lddt_ca": 0.10, "tm_align": 1.00, "format": 0.00}
+
+
+def _text(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list) and value and isinstance(value[-1], dict):
+        return str(value[-1].get("content", ""))
+    return str(value or "")
+
+
+def _ids(value: Any) -> list[int]:
+    text = _text(value)
+    blocks = STRUCT_RE.findall(text)
+    block = blocks[-1] if blocks else text
+    return [int(token) for token in DPLM2_RE.findall(block)]
+
+
+def _response_ids(value: Any) -> list[int]:
+    """Extract IDs only from the last complete response structure block."""
+    blocks = STRUCT_RE.findall(_text(value))
+    if not blocks:
+        return []
+    return [int(token) for token in DPLM2_RE.findall(blocks[-1])]
+
+
+def _gt_ids(value: Any) -> list[int]:
+    if isinstance(value, (list, tuple)):
+        return [int(token) for token in value]
+    return _ids(value)
+
+
+def _token_acc(pred: Sequence[int], target: Sequence[int]) -> float:
+    """Swift-compatible exact positional token accuracy.
+
+    This intentionally does *not* mean set/substring overlap: token ``i`` is
+    counted only when it equals target token ``i``.  Keep this scalar stable
+    for reward compatibility and expose overlap diagnostics separately below.
+    """
+    if not target:
+        return 0.0
+    return float(sum(a == b for a, b in zip(pred, target)) / len(target))
+
+
+def _token_match_count(pred: Sequence[int], target: Sequence[int]) -> int:
+    """Number of exact positional matches used by ``_token_acc``."""
+    return int(sum(a == b for a, b in zip(pred, target)))
+
+
+def _token_overlap(pred: Sequence[int], target: Sequence[int]) -> float:
+    """Position-independent multiset overlap, normalized by target length.
+
+    C5/DPLM2 token IDs can be reordered while decoding to a structurally
+    similar fold.  This diagnostic answers the question "did any target token
+    occur in the prediction?" without inflating repeated IDs: each occurrence
+    is matched at most once.
+    """
+    if not target:
+        return 0.0
+    overlap = sum((Counter(pred) & Counter(target)).values())
+    return float(overlap / len(target))
+
+
+def _format_score(pred: Sequence[int], target: Sequence[int]) -> float:
+    if not target:
+        return 0.0
+    if len(pred) == len(target):
+        return 1.0
+    if not pred:
+        return 0.0
+    return max(0.0, 1.0 - abs(len(pred) - len(target)) / len(target))
+
+
+def _float_env(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _weights() -> dict[str, float]:
+    return {
+        "token_acc": _float_env("DPLM2_REWARD_WEIGHT_TOKEN_ACC", DEFAULT_WEIGHTS["token_acc"]),
+        "lddt_ca": _float_env("DPLM2_REWARD_WEIGHT_LDDT_CA", DEFAULT_WEIGHTS["lddt_ca"]),
+        "tm_align": _float_env("DPLM2_REWARD_WEIGHT_TM_ALIGN", DEFAULT_WEIGHTS["tm_align"]),
+        "format": _float_env("DPLM2_REWARD_WEIGHT_FORMAT", DEFAULT_WEIGHTS["format"]),
+    }
+
+
+def _load_module(path: Path):
+    spec = importlib.util.spec_from_file_location("verl_dplm2_struct_reward", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load reward plugin: {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault(spec.name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _env_enabled(name: str, default: bool = False) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() not in {"0", "false", "no", "off", ""}
+
+
+class _StructuralScorers:
+    def __init__(self) -> None:
+        root = Path(os.environ.get(
+            "DPLM2_REWARD_PLUGIN_DIR",
+            "/mnt/shared-storage-user/ai4sreason/zhanghan2/test_esm/dplm/rest",
+        ))
+        self.available = False
+        self.error = ""
+        self.lddt: Callable[..., Any] | None = None
+        self.tm_align: Callable[..., Any] | None = None
+        # Verl's reward loop dispatches samples concurrently through a thread
+        # executor.  Swift calls each ORM on a batch from one rank.  The DPLM2
+        # CUDA decoder is shared but is not documented as thread-safe, so guard
+        # decode/scoring to prevent concurrent mutation of one decoder object.
+        self._score_lock = threading.RLock()
+        try:
+            plugin_path = root / "dplm2_lddt_reward.py"
+            if not plugin_path.is_file():
+                raise FileNotFoundError(f"DPLM2 reward plugin not found: {plugin_path}")
+            tokenizer = os.environ.get("STRUCT_TOKENIZER")
+            if not tokenizer or not Path(tokenizer).exists():
+                raise FileNotFoundError(
+                    f"STRUCT_TOKENIZER is missing or does not exist: {tokenizer!r}"
+                )
+            tmalign = os.environ.get("TMALIGN_BIN")
+            if not tmalign or not Path(tmalign).is_file() or not os.access(tmalign, os.X_OK):
+                raise FileNotFoundError(
+                    f"TMALIGN_BIN is missing or not executable: {tmalign!r}"
+                )
+            module = _load_module(plugin_path)
+            self.lddt = module.DPLM2LddtCA()
+            self.tm_align = module.DPLM2TMAlign()
+            # Constructing the ORM alone is lazy: the decoder is normally
+            # built only on the first sampled structure.  Force construction
+            # before training when requested so a broken CUDA/tokenizer
+            # environment fails at startup instead of producing zero scores.
+            if _env_enabled("DPLM2_REWARD_EAGER_INIT", True):
+                decoder_fn = getattr(self.lddt, "_decoder", None)
+                if callable(decoder_fn):
+                    decoder_fn()
+            self.available = True
+        except Exception as exc:
+            self.error = f"{type(exc).__name__}: {exc}"
+            if os.environ.get("DPLM2_ALLOW_STRUCTURAL_REWARD_FALLBACK", "0") != "1":
+                raise RuntimeError(
+                    "Swift-compatible structural reward is unavailable; refusing token-only training: "
+                    f"{self.error}"
+                ) from exc
+            print(f"[dplm2_reward] structural scorers unavailable: {self.error}", file=sys.stderr)
+
+    def score(self, completion: str, target: str, extra: dict[str, Any]) -> tuple[float, float, float]:
+        lddt, tm_align, available = self.score_batch([completion], [target], [extra])
+        return lddt[0], tm_align[0], available
+
+    def score_batch(
+        self, completions: Sequence[str], targets: Sequence[str], extras: Sequence[dict[str, Any]]
+    ) -> tuple[list[float], list[float], float]:
+        if not self.available or self.lddt is None or self.tm_align is None:
+            zeros = [0.0] * len(completions)
+            return zeros, zeros.copy(), 0.0
+        kwargs = {
+            "seq": [str(extra.get("seq", "")) for extra in extras],
+            "sample_id": [extra.get("sample_id") or extra.get("uid") for extra in extras],
+            "solution": list(targets),
+            "messages": [[] for _ in completions],
+            "meta": [extra.get("meta", {}) for extra in extras],
+        }
+        with self._score_lock:
+            structural_ok = True
+            try:
+                lddt = [float(value) for value in self.lddt(list(completions), **kwargs)]
+            except Exception as exc:
+                print(f"[dplm2_reward] lddt failure: {type(exc).__name__}: {exc}", file=sys.stderr)
+                if _env_enabled("DPLM2_FAIL_ON_STRUCTURAL_ERROR", True):
+                    raise RuntimeError(
+                        "DPLM2 lddt_ca scoring failed; refusing to record an invalid zero reward"
+                    ) from exc
+                structural_ok = False
+                lddt = [0.0] * len(completions)
+            try:
+                tm_align = [float(value) for value in self.tm_align(list(completions), **kwargs)]
+            except Exception as exc:
+                print(f"[dplm2_reward] tm_align failure: {type(exc).__name__}: {exc}", file=sys.stderr)
+                if _env_enabled("DPLM2_FAIL_ON_STRUCTURAL_ERROR", True):
+                    raise RuntimeError(
+                        "DPLM2 TM-align scoring failed; refusing to record an invalid zero reward"
+                    ) from exc
+                structural_ok = False
+                tm_align = [0.0] * len(completions)
+        # Fallback mode is explicitly diagnostic; make it visible to the
+        # reward metrics instead of claiming structural scores are valid.
+        return lddt, tm_align, float(structural_ok)
+
+
+_STRUCTURAL = None
+_STRUCTURAL_INIT_LOCK = threading.Lock()
+
+
+def compute_score_batch(data_source, solution_str, ground_truth, extra_info=None):
+    """Vectorized Swift-compatible reward used by Verl reward actors."""
+    del data_source
+    if len(solution_str) != len(ground_truth):
+        raise ValueError(
+            f"batched reward length mismatch: {len(solution_str)} completions vs {len(ground_truth)} targets"
+        )
+    if extra_info is not None and len(extra_info) != len(solution_str):
+        raise ValueError(
+            f"batched reward length mismatch: {len(extra_info)} metadata rows vs {len(solution_str)} completions"
+        )
+    global _STRUCTURAL
+    if _STRUCTURAL is None:
+        with _STRUCTURAL_INIT_LOCK:
+            if _STRUCTURAL is None:
+                _STRUCTURAL = _StructuralScorers()
+    completions = [_text(value) for value in solution_str]
+    targets_text = [_text(value) for value in ground_truth]
+    extras = [dict(value or {}) for value in (extra_info or [{} for _ in completions])]
+    # Responses must contain a complete C5/C5P structure block.  ``gts`` may
+    # be a raw token string, so it keeps _gt_ids' raw-string fallback.
+    predictions = [_response_ids(value) for value in completions]
+    targets = [_gt_ids(value) for value in ground_truth]
+    response_block_counts = [len(STRUCT_RE.findall(value)) for value in completions]
+    length_matches = [bool(target and len(pred) == len(target)) for pred, target in zip(predictions, targets)]
+    token_accs = [_token_acc(pred, target) for pred, target in zip(predictions, targets)]
+    token_match_counts = [_token_match_count(pred, target) for pred, target in zip(predictions, targets)]
+    token_overlaps = [_token_overlap(pred, target) for pred, target in zip(predictions, targets)]
+    format_scores = [_format_score(pred, target) for pred, target in zip(predictions, targets)]
+    lddt_values, tm_values, structural_available = _STRUCTURAL.score_batch(completions, targets_text, extras)
+    weights = _weights()
+    results = []
+    for pred, target, token_acc, token_match_count, token_overlap, format_score, lddt_ca, tm_align, length_match, block_count in zip(
+        predictions,
+        targets,
+        token_accs,
+        token_match_counts,
+        token_overlaps,
+        format_scores,
+        lddt_values,
+        tm_values,
+        length_matches,
+        response_block_counts,
+    ):
+        weighted_total = (
+            weights["token_acc"] * token_acc
+            + weights["lddt_ca"] * lddt_ca
+            + weights["tm_align"] * tm_align
+            + weights["format"] * format_score
+        )
+        results.append({
+            "score": float(weighted_total),
+            "weighted_total": float(weighted_total),
+            "token_acc": float(token_acc),
+            "token_match_count": float(token_match_count),
+            "token_overlap": float(token_overlap),
+            "lddt_ca": float(lddt_ca),
+            "tm_align": float(tm_align),
+            "format": float(format_score),
+            "reward_weight_token_acc": weights["token_acc"],
+            "reward_weight_lddt_ca": weights["lddt_ca"],
+            "reward_weight_tm_align": weights["tm_align"],
+            "reward_weight_format": weights["format"],
+            "structural_reward_available": float(structural_available),
+            "fullres_length_match": float(length_match),
+            "structural_score_attempted": float(structural_available and length_match),
+            "tm_align_zero": float(structural_available and length_match and tm_align == 0.0),
+            "pred_token_count": float(len(pred)),
+            "target_token_count": float(len(target)),
+            "response_structure_block_count": float(block_count),
+            "response_has_complete_structure": float(block_count > 0),
+            # This is a diagnostic, never part of the weighted reward.  It
+            # catches the exact situation where positional token accuracy is
+            # zero but a structural scorer still finds a meaningful fold.
+            "token_acc_zero_structural_positive": float(
+                structural_available
+                and length_match
+                and token_acc == 0.0
+                and (lddt_ca > 0.0 or tm_align > 0.0)
+            ),
+        })
+    return results
+
+
+def compute_score(data_source, solution_str, ground_truth, extra_info=None):
+    """Return one weighted reward while sharing the vectorized implementation."""
+    return compute_score_batch([data_source], [solution_str], [ground_truth], [extra_info or {}])[0]
+
+
+compute_score.compute_batch = compute_score_batch

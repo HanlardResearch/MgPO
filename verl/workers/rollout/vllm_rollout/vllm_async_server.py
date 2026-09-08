@@ -143,7 +143,7 @@ class vLLMHttpServer:
             enable_full_determinism(seed=rollout_seed)
             os.environ["VERL_FULL_DETERMINISM"] = "1"
             os.environ["VERL_SEED"] = str(rollout_seed)
-            os.environ["VLLM_BATCH_INVARIANT"] = "1"
+            os.environ["VERL_VLLM_BATCH_INVARIANT"] = "1"
 
         self.rollout_mode = rollout_mode
         self.workers = workers
@@ -427,8 +427,19 @@ class vLLMHttpServer:
 
         # 3. launch server
         if self.node_rank == 0:
+            # get_free_port(..., with_alive_sock=True) keeps these sockets open
+            # as a short-lived reservation. Release the reservations before
+            # vLLM/Torch TCPStore binds the same ports; otherwise another
+            # startup path can intermittently fail with EADDRINUSE.
+            for attr in ("_master_sock", "_dp_rpc_sock", "_dp_master_sock"):
+                sock = getattr(self, attr, None)
+                if sock is not None:
+                    sock.close()
+                    setattr(self, attr, None)
             await self.run_server(server_args)
         else:
+            # Let the master release its reservations before workers connect.
+            await asyncio.sleep(3)
             await self.run_headless(server_args)
 
     async def run_server(self, args: argparse.Namespace):
@@ -575,6 +586,13 @@ class vLLMHttpServer:
         sampling_params["logprobs"] = 0 if sampling_params.pop("logprobs", False) else None
         sampling_params.setdefault("repetition_penalty", self.config.get("repetition_penalty", 1.0))
         sampling_params.setdefault("ignore_eos", self.config.get("ignore_eos", False))
+        # vLLM's model-level override_generation_config does not reliably
+        # apply an EOS override to per-request SamplingParams.  Add the
+        # configured EOS as a request-level stop token, matching Swift's
+        # template stop-token behavior (notably <|im_end|> for C5P).
+        configured_eos = self.config.get("eos_token_id", None)
+        if configured_eos is not None:
+            sampling_params.setdefault("stop_token_ids", [int(configured_eos)])
         # Inject per-request seed for deterministic sampling when full_determinism is enabled.
         if self.config.full_determinism:
             sampling_params.setdefault("seed", self.replica_rank + self.config.seed)
@@ -984,13 +1002,21 @@ class vLLMHttpServer:
         """Return the override_generation_config dict."""
         # Override default generation config from hugging face model config,
         # user can still override them by passing kwargs in each request.
-        return dict(
+        generation_config = dict(
             temperature=self.config.temperature,
             top_k=self.config.top_k,
             top_p=self.config.top_p,
             repetition_penalty=1.0,
             max_new_tokens=self.config.response_length,
         )
+        # Some exported Qwen checkpoints have inconsistent tokenizer metadata:
+        # the model emits the chat boundary token im_end but the saved
+        # tokenizer declares endoftext as EOS. Pass an explicit EOS through
+        # vLLM generation config when the rollout config requests it.
+        eos_token_id = self.config.get("eos_token_id", None)
+        if eos_token_id is not None:
+            generation_config["eos_token_id"] = int(eos_token_id)
+        return generation_config
 
     def _apply_quantization(self) -> tuple[Optional[str], dict]:
         """Process quantization config. Returns (quantization_str, hf_overrides)."""

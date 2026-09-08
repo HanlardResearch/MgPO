@@ -116,7 +116,7 @@ def get_ppo_ray_runtime_env(config=None):
         if os.environ.get(key) is not None:
             runtime_env["env_vars"].pop(key, None)
     # Always forward these at call-time, not import-time.
-    for key in ("VERL_FULL_DETERMINISM", "VLLM_BATCH_INVARIANT", "VERL_RL_INSIGHT_ENABLE"):
+    for key in ("VERL_FULL_DETERMINISM", "VERL_VLLM_BATCH_INVARIANT", "VERL_RL_INSIGHT_ENABLE"):
         runtime_env["env_vars"][key] = os.environ.get(key, "0")
     # Forward only when set: empty string breaks vLLM ParallelConfig int parsing.
     for key in (
@@ -125,8 +125,19 @@ def get_ppo_ray_runtime_env(config=None):
         "FLASH_ATTENTION_DETERMINISTIC",
         "NCCL_DETERMINISTIC",
         "NCCL_ALGO",
+        # Network settings must reach actors created on every Ray node.
+        # Keep them opt-in so the launcher can select the node-local values.
+        "NCCL_SOCKET_IFNAME",
+        "GLOO_SOCKET_IFNAME",
+        "NCCL_IB_HCA",
+        "NCCL_IB_GID_INDEX",
+        "NCCL_IB_TC",
+        "NCCL_CROSS_NIC",
+        "NCCL_IB_DISABLE",
+        "NCCL_DEBUG",
+        "NCCL_DEBUG_SUBSYS",
     ):
         val = os.environ.get(key)
-        if val is not None:
+        if val:
             runtime_env["env_vars"][key] = val
     return runtime_env

@@ -345,6 +345,20 @@ def roundup_divisible(a: int, b: int) -> int:
     return ((a + b - 1) // b) * b
 
 
+def _capacity_limited_balanced_partitions(workloads, k_partitions, capacity):
+    """Greedily balance workload without ever exceeding a partition item cap."""
+    partitions = [[] for _ in range(k_partitions)]
+    partition_workloads = [0 for _ in range(k_partitions)]
+    for item in sorted(range(len(workloads)), key=lambda index: (-workloads[index], index)):
+        candidates = [index for index, partition in enumerate(partitions) if len(partition) < capacity]
+        assert candidates, "partition capacity is too small for the requested items"
+        target = min(candidates, key=lambda index: (partition_workloads[index], len(partitions[index]), index))
+        partitions[target].append(item)
+        partition_workloads[target] += workloads[item]
+    assert all(partitions), "capacity-limited partitioning produced an empty micro-batch"
+    return partitions
+
+
 def rearrange_micro_batches(
     batch,
     max_token_len,
@@ -354,6 +368,7 @@ def rearrange_micro_batches(
     min_num_micro_batch=None,
     use_dynamic_bsz_balance=True,
     force_group_size=1,
+    max_samples_per_micro_batch=None,
 ):
     """
     Split a batch into micro-batches by total token count, with optional DP sync and padding.
@@ -367,6 +382,8 @@ def rearrange_micro_batches(
         min_num_micro_batch (int, optional): force at least this many splits (pads empty ones).
         use_dynamic_bsz_balance (bool, optional): balance the computational workload between micro-batches
         force_group_size (int, optional): force consecutive samples to be in the same micro-batch (for RM training).
+        max_samples_per_micro_batch (int, optional): hard per-rank sample cap used in addition to the
+            token budget. This keeps ``micro_batch_size_per_gpu`` meaningful when dynamic batching is enabled.
 
     Returns:
         List[TensorDict]: the micro-batches.
@@ -396,6 +413,16 @@ def rearrange_micro_batches(
     # When force_group_size > 1, we work with groups instead of individual samples
     num_groups = batch_size // force_group_size
     num_micro_batches = min(num_groups, ceildiv(total_seqlen, max_token_len))
+    max_groups_per_micro_batch = None
+    if max_samples_per_micro_batch is not None:
+        max_samples_per_micro_batch = int(max_samples_per_micro_batch)
+        assert max_samples_per_micro_batch > 0, "max_samples_per_micro_batch must be positive"
+        assert max_samples_per_micro_batch % force_group_size == 0, (
+            f"max_samples_per_micro_batch ({max_samples_per_micro_batch}) must be divisible by "
+            f"force_group_size ({force_group_size})"
+        )
+        max_groups_per_micro_batch = max_samples_per_micro_batch // force_group_size
+        num_micro_batches = max(num_micro_batches, ceildiv(num_groups, max_groups_per_micro_batch))
     if min_num_micro_batch is not None:
         # used to support pp
         num_micro_batches = max(min_num_micro_batch, num_micro_batches)
@@ -419,7 +446,14 @@ def rearrange_micro_batches(
         group_workloads = workloads_per_sample_grouped.sum(dim=1).cpu().tolist()
 
         # Partition groups instead of individual samples
-        micro_bsz_group_idx = get_seqlen_balanced_partitions(group_workloads, num_micro_batches, equal_size=False)
+        if max_groups_per_micro_batch is None:
+            micro_bsz_group_idx = get_seqlen_balanced_partitions(
+                group_workloads, num_micro_batches, equal_size=False
+            )
+        else:
+            micro_bsz_group_idx = _capacity_limited_balanced_partitions(
+                group_workloads, num_micro_batches, max_groups_per_micro_batch
+            )
 
         # Convert group indices back to sample indices
         micro_bsz_idx = []
@@ -435,7 +469,12 @@ def rearrange_micro_batches(
         # Original logic for force_group_size == 1
         # note that seq_len_effective is a GPU tensor. We need to make it a list to avoid D2H!
         workloads = calculate_workload(seq_len_effective).cpu().tolist()
-        micro_bsz_idx = get_seqlen_balanced_partitions(workloads, num_micro_batches, equal_size=False)
+        if max_samples_per_micro_batch is None:
+            micro_bsz_idx = get_seqlen_balanced_partitions(workloads, num_micro_batches, equal_size=False)
+        else:
+            micro_bsz_idx = _capacity_limited_balanced_partitions(
+                workloads, num_micro_batches, max_samples_per_micro_batch
+            )
 
     if use_dynamic_bsz_balance:
         # Use the sum of squared sequence lengths to approximate attention computation workload
@@ -462,7 +501,14 @@ def rearrange_micro_batches(
     micro_batches = []
 
     for partition in micro_bsz_idx:
-        curr_micro_batch = tu.index_select_tensor_dict(batch, partition)
+        # Avoid rebuilding a singleton jagged TensorDict when it is already the
+        # complete local batch.  In torch 2.10, unbinding a one-row mRoPE
+        # nested tensor (ragged_idx=2) can incorrectly split its rope dimension
+        # and fail with ``split_with_sizes ... got split_sizes=[4]``.
+        if partition == list(range(batch_size)):
+            curr_micro_batch = batch
+        else:
+            curr_micro_batch = tu.index_select_tensor_dict(batch, partition)
         micro_batches.append(curr_micro_batch)
 
     return micro_batches, micro_bsz_idx

@@ -8,6 +8,15 @@
 **/playground
 **/wandb
 
+# Local model checkpoints and exported weights are not source artifacts.
+models/
+*.safetensors
+*.bin
+*.pth
+
+# Editor/backup copies created while iterating on experiments.
+*.orig
+
 /pyrightconfig.json
 
 # Byte-compiled / optimized / DLL files

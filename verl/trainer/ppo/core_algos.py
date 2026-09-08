@@ -22,7 +22,8 @@ __all__ = ["register_adv_est", "get_adv_estimator_fn", "AdvantageEstimator"]
 
 from collections import defaultdict
 from enum import Enum
-from typing import Any, Callable, Optional
+import math
+from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 import torch
@@ -108,6 +109,9 @@ class AdvantageEstimator(str, Enum):
     OPTIMAL_TOKEN_BASELINE = "optimal_token_baseline"
     TIR_OPTIMAL_TOKEN_BASELINE = "tir_optimal_token_baseline"
     GDPO = "gdpo"
+    # Anchor-only MuPO: mutation children are logged/selected but do not alter
+    # the on-policy GRPO baseline or actor gradient.
+    MUPO_GRPO = "mupo_grpo"
 
 
 ADV_ESTIMATOR_REGISTRY: dict[str, Any] = {}
@@ -329,6 +333,104 @@ def compute_grpo_outcome_advantage(
         scores = scores.unsqueeze(-1) * response_mask
 
     return scores, scores
+
+
+@register_adv_est("mupo_grpo")
+def compute_mupo_grpo_outcome_advantage(
+    token_level_rewards: torch.Tensor,
+    response_mask: torch.Tensor,
+    index: np.ndarray,
+    is_mutant: Sequence[bool] | None = None,
+    epsilon: float = 1e-6,
+    norm_adv_by_std_in_grpo: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """GRPO outcome advantages whose statistics contain anchors only.
+
+    ``is_mutant`` is metadata from the rollout/mutation adapter.  Children get
+    zero advantage, while their reward can still be consumed by a selector or
+    an auxiliary objective.  Missing metadata is treated as all-anchor for a
+    safe, backwards-compatible failure mode.
+    """
+    scores = token_level_rewards.sum(dim=-1)
+    mutant_flags = list(is_mutant) if is_mutant is not None else [False] * scores.shape[0]
+    if len(mutant_flags) != scores.shape[0]:
+        raise ValueError("is_mutant must have one entry per rollout")
+    grouped: dict[Any, list[int]] = defaultdict(list)
+    for row, group_id in enumerate(index):
+        if not mutant_flags[row]:
+            grouped[group_id].append(row)
+    with torch.no_grad():
+        advantages = torch.zeros_like(scores)
+        for rows in grouped.values():
+            anchor_scores = scores[rows]
+            mean = anchor_scores.mean()
+            scale = anchor_scores.std(unbiased=True) + epsilon if len(rows) > 1 else scores.new_tensor(1.0)
+            if not norm_adv_by_std_in_grpo:
+                scale = scores.new_tensor(1.0)
+            advantages[rows] = (anchor_scores - mean) / scale
+        advantages = advantages.unsqueeze(-1) * response_mask
+    return advantages, advantages
+
+
+def compute_mgpo_outcome_advantage(
+    token_level_rewards: torch.Tensor,
+    response_mask: torch.Tensor,
+    index: np.ndarray,
+    is_mutant: Sequence[bool],
+    mutant_advantages: Sequence[float],
+    group_weights: Sequence[float],
+    negative_offpolicy_weights: Sequence[float],
+    epsilon: float = 1e-6,
+    norm_adv_by_std_in_grpo: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Assemble the 8-anchor + 24-mutant MGPO advantages.
+
+    Anchor statistics are computed from anchors only.  Mutant advantages are
+    the full-cluster baselines produced by ``select_mgpo_mutant_groups``.
+    Group quality and the distance proxy are folded into the scalar advantage;
+    the registered MGPO policy loss then applies TOPR only to anchor rows.
+    """
+    scores = token_level_rewards.sum(dim=-1)
+    row_count = scores.shape[0]
+    metadata = (is_mutant, mutant_advantages, group_weights, negative_offpolicy_weights)
+    if any(len(values) != row_count for values in metadata):
+        raise ValueError("MGPO metadata must have one entry per training row")
+    mutant_flags = [bool(value) for value in is_mutant]
+    grouped: dict[Any, list[int]] = defaultdict(list)
+    for row, group_id in enumerate(index):
+        if not mutant_flags[row]:
+            grouped[group_id].append(row)
+
+    with torch.no_grad():
+        scalars = torch.zeros_like(scores)
+        for rows in grouped.values():
+            # Invalid/truncated anchors are retained as fixed-shape rows but
+            # arrive with an all-zero response mask.  Exclude those rows from
+            # anchor statistics instead of letting their malformed reward
+            # shift every valid anchor, and do not require eight trainable
+            # anchors when a prompt has been partially quarantined.
+            valid_rows = [row for row in rows if bool(response_mask[row].any())]
+            if not valid_rows:
+                continue
+            anchor_scores = scores[valid_rows]
+            mean = anchor_scores.mean()
+            scale = (
+                anchor_scores.std(unbiased=True) + epsilon
+                if norm_adv_by_std_in_grpo and len(valid_rows) > 1
+                else scores.new_tensor(1.0)
+            )
+            for row in valid_rows:
+                scalars[row] = (scores[row] - mean) / scale * float(group_weights[row])
+        for row, is_child in enumerate(mutant_flags):
+            if not is_child:
+                continue
+            advantage = float(mutant_advantages[row])
+            weight = float(group_weights[row])
+            if advantage < 0:
+                weight *= float(negative_offpolicy_weights[row])
+            scalars[row] = advantage * weight
+        advantages = scalars.unsqueeze(-1) * response_mask
+    return advantages, advantages
 
 
 @register_adv_est(AdvantageEstimator.GRPO_VECTORIZED)
@@ -1374,6 +1476,222 @@ def compute_policy_loss_vanilla(
         "actor/pg_clipfrac_lower": pg_clipfrac_lower.detach().item(),
     }
     return pg_loss, pg_metrics
+
+
+@register_policy_loss("topr")
+def compute_policy_loss_topr(
+    old_log_prob: torch.Tensor,
+    log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    loss_agg_mode: str = "seq-mean-token-mean",
+    config: Optional[ActorConfig] = None,
+    rollout_is_weights: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Compute the canonical Tapered Off-Policy REINFORCE (TOPR) loss.
+
+    TOPR (https://arxiv.org/abs/2503.14286) uses the behavior policy stored
+    in ``old_log_prob`` as ``mu``.  Positive-reward trajectories receive an
+    SFT-like score-function update (weight one); negative trajectories receive
+    a truncated sequence importance weight ``min(pi / mu, 1)``.  The sequence
+    ratio is evaluated in geometric-mean log space for numerical stability,
+    and the weight is detached because TOPR defines a weighted score-function
+    gradient rather than differentiating through the importance ratio.
+
+    ``advantages`` is normally the scalar, group-normalized GRPO advantage
+    broadcast over response tokens.  Sequence-mean/token-mean aggregation is
+    used deliberately so long completions do not dominate the update merely
+    because they contain more tokens.
+    """
+    assert config is not None
+    mask = response_mask.to(torch.bool)
+    token_counts = mask.sum(dim=-1).clamp_min(1)
+
+    # Compute log(pi / mu) as a geometric-mean sequence ratio.  Clamp the
+    # exponent's upper side at zero, so negative examples are always weighted
+    # in [0, 1] and extreme off-policy ratios cannot overflow.
+    sequence_log_ratio = ((log_prob - old_log_prob) * mask).sum(dim=-1) / token_counts
+    negative_weight = torch.exp(torch.minimum(sequence_log_ratio, torch.zeros_like(sequence_log_ratio))).detach()
+    sequence_advantage = (advantages * mask).sum(dim=-1) / token_counts
+    sequence_weight = torch.where(
+        sequence_advantage >= 0,
+        torch.ones_like(negative_weight),
+        negative_weight,
+    )
+    loss_mat = -sequence_weight.unsqueeze(-1) * advantages * log_prob
+    if rollout_is_weights is not None:
+        loss_mat = loss_mat * rollout_is_weights
+
+    # TOPR's trajectory-level objective is independent of the caller's PPO
+    # token aggregation setting.  Use the same normalized sequence objective
+    # as the reference implementation while retaining global batch scaling.
+    pg_loss = agg_loss(
+        loss_mat=loss_mat,
+        loss_mask=mask,
+        loss_agg_mode="seq-mean-token-mean",
+        **config.global_batch_info,
+    )
+    negative_rows = sequence_advantage < 0
+    return pg_loss, {
+        "actor/topr_negative_weight": negative_weight[negative_rows].mean().detach().item()
+        if negative_rows.any()
+        else negative_weight.new_tensor(0.0).item(),
+        "actor/topr_positive_fraction": (sequence_advantage >= 0).float().mean().detach().item(),
+        "actor/topr_log_ratio": sequence_log_ratio.mean().detach().item(),
+    }
+
+
+@register_policy_loss("mgpo")
+def compute_policy_loss_mgpo(
+    old_log_prob: torch.Tensor,
+    log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    loss_agg_mode: str = "seq-mean-token-mean",
+    config: Optional[ActorConfig] = None,
+    rollout_is_weights: torch.Tensor | None = None,
+    is_mutant: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Canonical MGPO score-function loss with anchor-only TOPR.
+
+    Positive anchors use an SFT update and negative anchors use the detached
+    geometric-mean TOPR ratio.  Evolutionary mutants have no rollout behavior
+    policy, so their negative distance-proxy weight is already represented in
+    ``advantages`` and no PPO/TOPR ratio is applied to them.
+    """
+    assert config is not None
+    if is_mutant is None:
+        raise ValueError("MGPO policy loss requires is_mutant metadata")
+    row_is_mutant = is_mutant.to(device=log_prob.device, dtype=torch.bool).reshape(-1)
+    if row_is_mutant.shape[0] != log_prob.shape[0]:
+        raise ValueError("MGPO is_mutant metadata must align with the batch")
+
+    mask = response_mask.to(torch.bool)
+    token_counts = mask.sum(dim=-1).clamp(min=1)
+    sequence_log_ratio = ((log_prob - old_log_prob) * mask).sum(dim=-1) / token_counts
+    negative_topr = torch.exp(torch.minimum(sequence_log_ratio, torch.zeros_like(sequence_log_ratio))).detach()
+    sequence_advantage = (advantages * mask).sum(dim=-1) / token_counts
+    anchor_topr = torch.where(sequence_advantage >= 0, torch.ones_like(negative_topr), negative_topr)
+    sequence_weight = torch.where(row_is_mutant, torch.ones_like(anchor_topr), anchor_topr)
+    loss_mat = -sequence_weight.unsqueeze(-1) * advantages * log_prob
+    if rollout_is_weights is not None:
+        loss_mat = loss_mat * rollout_is_weights
+    pg_loss = agg_loss(
+        loss_mat=loss_mat,
+        loss_mask=mask,
+        loss_agg_mode="seq-mean-token-mean",
+        **config.global_batch_info,
+    )
+    anchor_rows = ~row_is_mutant
+    anchor_weight_mean = (anchor_topr[anchor_rows].mean() if anchor_rows.any()
+                          else anchor_topr.new_tensor(0.0))
+    return pg_loss, {
+        "actor/mgpo_anchor_topr_weight": anchor_weight_mean.detach().item(),
+        "actor/mgpo_mutant_fraction": row_is_mutant.float().mean().detach().item(),
+    }
+
+
+@register_policy_loss("mupo_sft")
+def compute_policy_loss_mupo_sft(
+    old_log_prob: torch.Tensor,
+    log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    loss_agg_mode: str = "seq-mean-token-mean",
+    config: Optional[ActorConfig] = None,
+    rollout_is_weights: torch.Tensor | None = None,
+    is_mutant: torch.Tensor | None = None,
+    mutant_sft_weight: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Anchor PPO plus positive-only SFT on prompt-aligned C5P mutants.
+
+    Mutants are produced by an evolutionary search rather than the rollout
+    behavior policy.  They therefore never enter the PPO ratio.  Only
+    reward-improving mutants receive a detached SFT weight; anchor rows retain
+    the ordinary clipped PPO objective and are the only rows used for PPO/KL
+    diagnostics.
+    """
+    assert config is not None
+    if is_mutant is None or mutant_sft_weight is None:
+        raise ValueError("MuPO SFT loss requires mutant provenance and SFT weights")
+    row_is_mutant = is_mutant.to(device=log_prob.device, dtype=torch.bool).reshape(-1)
+    row_weight = mutant_sft_weight.to(device=log_prob.device, dtype=log_prob.dtype).reshape(-1).detach()
+    if row_is_mutant.shape[0] != log_prob.shape[0] or row_weight.shape[0] != log_prob.shape[0]:
+        raise ValueError("MuPO SFT metadata must align with the actor batch")
+
+    mask = response_mask.to(torch.bool)
+    anchor_mask = mask & (~row_is_mutant).unsqueeze(-1)
+    mutant_mask = mask & row_is_mutant.unsqueeze(-1)
+    raw_log_ratio = log_prob - old_log_prob
+    # Bound exponentiation numerically. PPO/dual-clip still controls the
+    # surrogate objective; this prevents extreme rollout mismatches from
+    # producing meaningless ratios or overflow in diagnostics.
+    ratio_log_cap = float(config.policy_loss.get("mupo_ratio_log_cap", 4.0))
+    if not math.isfinite(ratio_log_cap) or ratio_log_cap <= 0.0:
+        raise ValueError(f"MuPO mupo_ratio_log_cap must be finite and > 0, got {ratio_log_cap}")
+    negative_approx_kl = torch.clamp(raw_log_ratio, min=-ratio_log_cap, max=ratio_log_cap)
+    ratio = torch.exp(negative_approx_kl)
+    clip_low = config.clip_ratio_low if config.clip_ratio_low is not None else config.clip_ratio
+    clip_high = config.clip_ratio_high if config.clip_ratio_high is not None else config.clip_ratio
+    loss_unclipped = -advantages * ratio
+    loss_clipped = -advantages * torch.clamp(ratio, 1 - clip_low, 1 + clip_high)
+    # Keep the same dual-clip safety bound as vanilla PPO. Without this
+    # lower bound, a negative-advantage token whose policy ratio drifts far
+    # above one can contribute exp(20) to the MuPO anchor loss even though
+    # the ordinary PPO clip is enabled. This caused the hundreds/thousands
+    # scale pg_loss observed in long MuPO runs.
+    clip_pg_losses1 = torch.maximum(loss_unclipped, loss_clipped)
+    clip_ratio_c = float(config.get("clip_ratio_c", 3.0))
+    if clip_ratio_c <= 1.0:
+        raise ValueError(f"MuPO clip_ratio_c must be > 1, got {clip_ratio_c}")
+    loss_dual_clipped = -advantages * clip_ratio_c
+    anchor_token_loss = torch.where(
+        advantages < 0,
+        torch.minimum(loss_dual_clipped, clip_pg_losses1),
+        clip_pg_losses1,
+    )
+    if rollout_is_weights is not None:
+        anchor_token_loss = anchor_token_loss * rollout_is_weights
+
+    token_counts = mask.sum(dim=-1).clamp(min=1)
+    anchor_sequence_loss = (anchor_token_loss * anchor_mask).sum(dim=-1) / token_counts
+    anchor_rows = ~row_is_mutant
+    anchor_loss = (anchor_sequence_loss[anchor_rows].mean() if anchor_rows.any()
+                   else log_prob.sum() * 0.0)
+
+    mutant_sequence_nll = -(log_prob * mutant_mask).sum(dim=-1) / token_counts
+    positive_weight = row_weight * row_is_mutant.to(row_weight.dtype)
+    weight_sum = positive_weight.sum()
+    mutant_loss = ((mutant_sequence_nll * positive_weight).sum() / weight_sum.clamp(min=1.0)
+                   if row_is_mutant.any() else log_prob.sum() * 0.0)
+    coefficient = float(config.policy_loss.get("mupo_mutant_loss_weight", 0.003))
+    pg_loss = anchor_loss + coefficient * mutant_loss
+
+    anchor_kl = (verl_F.masked_mean(-negative_approx_kl, anchor_mask)
+                 if anchor_mask.any() else log_prob.new_tensor(0.0))
+    clip_fraction = (verl_F.masked_mean((loss_clipped > loss_unclipped).float(), anchor_mask)
+                     if anchor_mask.any() else log_prob.new_tensor(0.0))
+    return pg_loss, {
+        "actor/pg_clipfrac": clip_fraction.detach().item(),
+        "actor/ppo_kl": anchor_kl.detach().item(),
+        "actor/mupo_anchor_loss": anchor_loss.detach().item(),
+        "actor/mupo_mutant_sft_loss": mutant_loss.detach().item(),
+        "actor/mupo_positive_mutant_fraction": (positive_weight > 0).float().mean().detach().item(),
+        "actor/mupo_ratio_max": ratio.detach().masked_select(anchor_mask).max().item()
+        if anchor_mask.any() else 0.0,
+        "actor/mupo_ratio_max_raw": torch.exp(
+            torch.clamp(raw_log_ratio.detach().float(), min=-20.0, max=20.0)
+        ).masked_select(anchor_mask).max().item() if anchor_mask.any() else 0.0,
+        "actor/mupo_ratio_cap_fraction": (
+            (raw_log_ratio.detach().abs() > ratio_log_cap).float()
+            .masked_select(anchor_mask).mean().item() if anchor_mask.any() else 0.0
+        ),
+        "actor/mupo_dual_clip_fraction": (
+            ((advantages < 0) & (clip_pg_losses1 > loss_dual_clipped)).float()
+            .masked_select(anchor_mask).mean().item()
+            if anchor_mask.any() else 0.0
+        ),
+    }
 
 
 @register_policy_loss("dppo_tv")

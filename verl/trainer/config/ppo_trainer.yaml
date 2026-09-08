@@ -76,6 +76,100 @@ algorithm:
   # Whether to normalize advantages by std (specific to GRPO)
   norm_adv_by_std_in_grpo: True
 
+  # Optional MuPO mutation branch; all defaults are inert.
+  mupo:
+
+    # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+    _target_: verl.trainer.config.MuPOConfig
+
+    # Enable mutation proposals during rollout/training
+    enabled: False
+
+    # Training objective: anchor_only keeps legacy behavior; mgpo enables 8+56 evolution and the MGPO loss
+    objective: anchor_only
+
+    # One of standard_ga, seqQD, BatchCluster-QD, CAMP, QDPP, ISLE, AOPS, ELEX, MAPX
+    strategy: standard_ga
+
+    # Keep children out of GRPO statistics and policy loss
+    anchor_only: True
+
+    # Number of children proposed for each anchor group; zero means disabled
+    children_per_group: 0
+
+    # Apply token-space proposals to generated response rows
+    response_mutation_enabled: True
+
+    # Per-token mutation probability for the initial generic Standard GA adapter
+    mutation_rate: 0.05
+
+    # Token vocabulary upper bound used by the generic adapter
+    vocabulary_size: 8192
+
+    # Deterministic proposal seed
+    seed: 0
+
+    # Reserved for the later positive-mutant SFT branch
+    mutant_sft_weight: 0.0
+
+    # Non-MGPO MuPO follows the Swift reference budget: eight generations,
+    # eight reward-evaluated children per prompt and generation.
+    evolution_generations: 8
+    candidate_pool_size: 64
+    quality_slots: 6
+    quality_slack_start: 0.09
+    quality_slack_end: 0.02
+    initial_mean_slack: 0.02
+    sequential_quality_slack: 0.03
+    sequential_novelty_margin: 0.002
+    sequential_archive_add_margin: 0.01
+    sequential_max_archive_size: 64
+
+    # Positive-only mutant SFT uses the exact top-quarter anchor cutoff.  The
+    # coefficient matches the validated Swift production recipe.
+    mutant_baseline: top25
+    mutant_sft_loss_weight: 0.003
+
+    # Number of fully evaluated MGPO evolution generations
+    mgpo_generations: 7
+
+    # Unique BatchCluster-QD mutants evaluated per prompt and generation
+    mgpo_mutants_per_generation: 8
+
+    # Reward-blind candidates clustered before the eight costly evaluations
+    mgpo_candidate_pool_size: 64
+
+    # Number of quality slots in the eight-member evolving population
+    mgpo_quality_slots: 6
+
+    # Initial best-relative quality slack for BatchCluster-QD survival
+    mgpo_quality_slack_start: 0.09
+
+    # Final best-relative quality slack for BatchCluster-QD survival
+    mgpo_quality_slack_end: 0.02
+
+    # Permitted drop from the initial anchor mean during QD survival
+    mgpo_initial_mean_slack: 0.02
+
+    # Number of distance-defined mutant groups
+    mgpo_num_groups: 3
+
+    # Reward-stratified representatives selected from each mutant group
+    mgpo_samples_per_group: 8
+
+    # Minimum adaptive quality weight for each of the four MGPO groups
+    mgpo_group_weight_floor: 0.2
+
+    # Target pseudo importance ratio at the median anchor distance
+    mgpo_median_pseudo_ratio: 0.5
+
+    # Apply the distance-derived pseudo importance weight to negative mutants.
+    # Disabled by default because mutants have no measured behavior policy.
+    mgpo_use_pseudo_importance: false
+
+    # Numerical epsilon for full-pool mutant advantage scaling
+    mgpo_advantage_epsilon: 0.0001
+
   # Group filtering configuration used by DAPO and entropy-based sampling
   filter_groups:
 
@@ -157,6 +251,9 @@ trainer:
   # Directory for logging rollout data; no dump if null
   rollout_data_dir: null
 
+  # Optional MGPO-only dump of anchors before C5 canonicalization
+  mgpo_raw_anchor_data_dir: null
+
   # Directory for logging validation data; no dump if null
   validation_data_dir: null
 
@@ -196,6 +293,11 @@ trainer:
 
   # Number of iterations to warm up the critic before updating policy
   critic_warmup: 0
+
+  # Emit fine-grained wall-clock timings for rollout generation and actor updates
+  # under the time_detail/* metric namespace. Disabled by default because it is
+  # intended for short diagnostic runs.
+  detail_time: false
 
   # Default path to distributed filesystem for saving checkpoints
   default_hdfs_dir: null

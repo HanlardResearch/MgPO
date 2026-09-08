@@ -81,9 +81,20 @@ def get_custom_reward_fn(config: DictConfig) -> Optional[RawRewardFn]:
 
     reward_kwargs = dict(reward_fn_config.get("reward_kwargs", {}))
     if not inspect.iscoroutinefunction(raw_fn):
-        return partial(_call_with_kwargs, raw_fn, reward_kwargs)
+        wrapped_fn = partial(_call_with_kwargs, raw_fn, reward_kwargs)
     else:
-        return partial(_call_with_kwargs_async, raw_fn, reward_kwargs)
+        wrapped_fn = partial(_call_with_kwargs_async, raw_fn, reward_kwargs)
+
+    # Custom rewards may expose a semantically equivalent vectorized entry
+    # point as ``compute_score.compute_batch``. Preserve it on the wrapper so
+    # reward managers can batch expensive GPU decoding and CPU-side scorers.
+    raw_batch_fn = getattr(raw_fn, "compute_batch", None)
+    if raw_batch_fn is not None:
+        if inspect.iscoroutinefunction(raw_batch_fn):
+            wrapped_fn.compute_batch = partial(_call_with_kwargs_async, raw_batch_fn, reward_kwargs)
+        else:
+            wrapped_fn.compute_batch = partial(_call_with_kwargs, raw_batch_fn, reward_kwargs)
+    return wrapped_fn
 
 
 def resolve_reward_manager_cls(config: DictConfig) -> type[RewardManagerBase]:

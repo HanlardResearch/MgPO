@@ -46,7 +46,7 @@ def run_ppo(config, task_runner_class) -> None:
     rm_rollout_cfg = config.reward.reward_model.rollout
     if rollout_cfg.full_determinism or (config.reward.reward_model.enable and rm_rollout_cfg.full_determinism):
         os.environ["VERL_FULL_DETERMINISM"] = "1"
-        os.environ["VLLM_BATCH_INVARIANT"] = "1"
+        os.environ["VERL_VLLM_BATCH_INVARIANT"] = "1"
         os.environ["PYTHONHASHSEED"] = str(rollout_cfg.seed)
 
     trainer_logger = config.trainer.get("logger", [])

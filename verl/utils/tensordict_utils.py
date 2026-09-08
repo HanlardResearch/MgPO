@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import os
 from typing import Any, Iterable
 
 import numpy as np
@@ -492,8 +493,24 @@ def index_select_tensor_dict(batch: TensorDict, indices: torch.Tensor | list[int
             if isinstance(tensor, torch.Tensor) and not tensor.is_nested:
                 data_dict[key] = tensor[indices]
             elif isinstance(tensor, torch.Tensor) and tensor.is_nested:
-                tensor_lst = tensor.unbind()  # for performance
-                selected_tensors = [tensor_lst[idx] for idx in indices]
+                # torch 2.10 has a nested-tensor bug for 3D+ jagged mRoPE
+                # tensors: ``unbind()`` uses the rope dimension as the split
+                # dimension and raises ``split_with_sizes expects ...``.
+                # Use the same padded/offset fallback as chunk_tensordict so
+                # dynamic-bsz micro-batching remains enabled.
+                try:
+                    tensor_lst = tensor.unbind(dim=0)  # fast path for 2D jagged tensors
+                    selected_tensors = [tensor_lst[int(idx)] for idx in indices]
+                except RuntimeError as exc:
+                    if os.environ.get("VERL_NESTED_TENSOR_SAFE_INDEX", "0") != "1":
+                        raise
+                    if "split_with_sizes" not in str(exc) and "unbind" not in str(exc):
+                        raise
+                    padded = tensor.to_padded_tensor(0)
+                    lengths = tensor.offsets().diff().tolist()
+                    selected_tensors = [
+                        padded[int(idx), ..., : lengths[int(idx)]] for idx in indices
+                    ]
                 data_dict[key] = nested_tensor_from_tensor_list(
                     selected_tensors, ragged_idx=getattr(tensor, "_ragged_idx", tensor.dim() - 1)
                 )

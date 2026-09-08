@@ -19,9 +19,13 @@ This trainer supports model-agonistic model initialization with huggingface
 """
 
 import json
+import logging
+import math
 import os
+import time
 import uuid
 from collections import defaultdict
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from pprint import pprint
 from typing import Any, Optional
@@ -40,6 +44,22 @@ from verl.single_controller.ray.base import create_colocated_worker_cls
 from verl.trainer.config import AlgoConfig
 from verl.trainer.distillation.losses import is_distillation_enabled
 from verl.trainer.ppo import core_algos
+from verl.trainer.ppo.mupo import (
+    bit_density,
+    build_batch_cluster_mutant_completions,
+    build_mutant_completions,
+    canonicalize_c5_completion,
+    epsilon_lexicase_indices,
+    final_dplm2_path,
+    mapx_cell,
+    normalized_lfq_distance,
+    path_novelty,
+    select_isle_population,
+    select_batch_cluster_qd_population,
+    select_mgpo_mutant_groups,
+    select_qdpp_population,
+    select_sequential_qd_population,
+)
 from verl.trainer.ppo.core_algos import AdvantageEstimator, agg_loss
 from verl.trainer.ppo.metric_utils import (
     compute_data_metrics,
@@ -48,7 +68,30 @@ from verl.trainer.ppo.metric_utils import (
     compute_variance_proxy_metrics,
     process_validation_metrics,
 )
+from verl.trainer.ppo.padding_utils import build_padding_position_ids
 from verl.trainer.ppo.reward import extract_reward
+# Detailed phase timing was an optional throughput-tuning aid.  Keep the
+# trainer call sites backward-compatible without making this module depend on
+# the removed ``time_detail`` helper or emitting ``time_detail/*`` metrics.
+class DetailTimeRecorder:
+    def __init__(self, enabled: bool = False, timings: Optional[dict[str, float]] = None):
+        self.enabled = False
+        self.timings = timings if timings is not None else {}
+
+    @contextmanager
+    def timer(self, *_args, **_kwargs):
+        yield
+
+    def as_metrics(self) -> dict[str, float]:
+        return {}
+
+    def record_rollout_timing(self, _timing: Any) -> None:
+        """Compatibility no-op for the removed detailed timing collector."""
+        return None
+
+
+def is_detail_time_enabled(_config: Any) -> bool:
+    return False
 from verl.trainer.ppo.utils import (
     Role,
     WorkerType,
@@ -100,13 +143,19 @@ def apply_kl_penalty(data: DataProto, kl_ctrl: core_algos.AdaptiveKLController, 
     kld = core_algos.kl_penalty(
         data.batch["old_log_probs"], data.batch["ref_log_prob"], kl_penalty=kl_penalty
     )  # (batch_size, response_length)
-    kld = kld * response_mask
+    kl_mask = response_mask
+    if "mgpo_is_mutant" in data.batch:
+        kl_mask = response_mask * (~data.batch["mgpo_is_mutant"].to(torch.bool)).unsqueeze(-1)
+    elif "mupo_is_mutant" in data.batch:
+        kl_mask = response_mask * (~data.batch["mupo_is_mutant"].to(torch.bool)).unsqueeze(-1)
+    kld = kld * kl_mask
     beta = kl_ctrl.value
 
     token_level_rewards = token_level_scores - beta * kld
 
-    current_kl = masked_mean(kld, mask=response_mask, axis=-1)  # average over sequence
-    current_kl = torch.mean(current_kl, dim=0).item()
+    current_kl = masked_mean(kld, mask=kl_mask, axis=-1)
+    valid_kl_rows = kl_mask.sum(dim=-1) > 0
+    current_kl = torch.mean(current_kl[valid_kl_rows], dim=0).item()
 
     # according to https://github.com/huggingface/trl/blob/951ca1841f29114b969b57b26c7d3e80a39f75a0/trl/trainer/ppo_trainer.py#L837
     kl_ctrl.update(current_kl=current_kl, n_steps=batch_size)
@@ -245,6 +294,31 @@ def compute_advantage(
         )
         data.batch["advantages"] = advantages
         data.batch["returns"] = returns
+    elif adv_estimator == "mupo_grpo":
+        # MuPO metadata lives in non_tensor_batch because it is provenance, not
+        # model input.  Missing metadata safely defaults to all anchors.
+        mupo_config = config.get("mupo", {}) if config is not None else {}
+        if mupo_config.get("objective", "anchor_only") == "mgpo":
+            advantages, returns = core_algos.compute_mgpo_outcome_advantage(
+                token_level_rewards=data.batch["token_level_rewards"],
+                response_mask=data.batch["response_mask"],
+                index=data.non_tensor_batch["uid"],
+                is_mutant=data.non_tensor_batch["is_mutant"],
+                mutant_advantages=data.non_tensor_batch["mgpo_advantage"],
+                group_weights=data.non_tensor_batch["mgpo_group_weight"],
+                negative_offpolicy_weights=data.non_tensor_batch["mgpo_offpolicy_weight"],
+                norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+            )
+        else:
+            advantages, returns = core_algos.compute_mupo_grpo_outcome_advantage(
+                token_level_rewards=data.batch["token_level_rewards"],
+                response_mask=data.batch["response_mask"],
+                index=data.non_tensor_batch["uid"],
+                is_mutant=data.non_tensor_batch.get("is_mutant"),
+                norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+            )
+        data.batch["advantages"] = advantages
+        data.batch["returns"] = returns
     else:
         # handle all other adv estimator type other than GAE and GRPO
         adv_estimator_fn = core_algos.get_adv_estimator_fn(adv_estimator)
@@ -329,6 +403,11 @@ class RayPPOTrainer:
         self.tokenizer = tokenizer
         self.processor = processor
         self.config = config
+        # A recorder is created afresh for every training step.  Keeping the
+        # reference on the trainer lets helper methods (and subclasses such as
+        # SeparateRayPPOTrainer) contribute detail timings without changing the
+        # long-standing method signatures.
+        self._detail_time_recorder: DetailTimeRecorder | None = None
 
         self.hybrid_engine = config.actor_rollout_ref.hybrid_engine
         assert self.hybrid_engine, "Currently, only support hybrid engine"
@@ -370,6 +449,33 @@ class RayPPOTrainer:
 
         self.checkpoint_manager = None
         self._init_dump_executor()
+
+    def _begin_detail_timing(self) -> DetailTimeRecorder:
+        """Create the per-step detailed timing recorder.
+
+        Detailed timing is deliberately opt-in.  When disabled the recorder's
+        context manager is a no-op, so the normal ``timing_raw`` values and
+        throughput calculations remain byte-for-byte compatible with the
+        legacy path.
+        """
+
+        recorder = DetailTimeRecorder(enabled=is_detail_time_enabled(getattr(self, "config", None)))
+        self._detail_time_recorder = recorder
+        return recorder
+
+    def _get_detail_time_recorder(self) -> DetailTimeRecorder:
+        """Return the active recorder, lazily creating one for direct calls."""
+
+        recorder = getattr(self, "_detail_time_recorder", None)
+        if recorder is None:
+            recorder = self._begin_detail_timing()
+        return recorder
+
+    def _detail_time_metrics(self) -> dict[str, float]:
+        """Return the active recorder's W&B metrics."""
+
+        recorder = getattr(self, "_detail_time_recorder", None)
+        return recorder.as_metrics() if recorder is not None else {}
 
     def _create_dataloader(self, train_dataset, val_dataset, collate_fn, train_sampler: Optional[Sampler]):
         """
@@ -476,6 +582,51 @@ class RayPPOTrainer:
 
         print(f"Dumped generations to {filename}")
 
+    @staticmethod
+    def _write_mgpo_raw_anchors(inputs, outputs, gts, scores, reward_extra_infos_dict, dump_path, global_steps):
+        """Persist MGPO anchors before C5 canonicalization.
+
+        This is deliberately a separate artifact: the normal rollout dump must
+        continue to contain the post-processed batch for GRPO/PPO and for the
+        existing MGPO training contract.
+        """
+        os.makedirs(dump_path, exist_ok=True)
+        filename = os.path.join(dump_path, f"raw_anchor_{global_steps}.jsonl")
+        n = len(inputs)
+        base_data = {"input": inputs, "output": outputs, "gts": gts, "score": scores,
+                     "step": [global_steps] * n}
+        for k, v in reward_extra_infos_dict.items():
+            if len(v) == n:
+                base_data[k] = v
+        with open(filename, "w") as f:
+            for i in range(n):
+                f.write(json.dumps({k: v[i] for k, v in base_data.items()},
+                                   ensure_ascii=False, default=str) + "\n")
+        print(f"Dumped MGPO raw anchors to {filename}")
+
+    def _dump_mgpo_raw_anchors(self, batch: DataProto, dump_path: str):
+        """Dump only MGPO's pre-canonicalization anchor population."""
+        inputs = self.tokenizer.batch_decode(batch.batch["prompts"], skip_special_tokens=True)
+        outputs = self.tokenizer.batch_decode(batch.batch["responses"], skip_special_tokens=False)
+        # Raw anchors are dumped before MGPO's reward pass materializes
+        # ``token_level_scores``. Rollout batches commonly carry the same
+        # per-token values under ``rm_scores`` at this point.
+        score_tensor = batch.batch.get("token_level_scores")
+        if score_tensor is None:
+            score_tensor = batch.batch.get("rm_scores")
+        scores = score_tensor.sum(-1).cpu().tolist() if score_tensor is not None else [None] * len(batch)
+        gts = [item.non_tensor_batch.get("reward_model", {}).get("ground_truth", None) for item in batch]
+        extras = {}
+        for key, value in batch.non_tensor_batch.items():
+            if key in {"reward_model", "extra_info"}:
+                continue
+            extras[key] = value.tolist() if hasattr(value, "tolist") else value
+        future = self._dump_executor.submit(
+            self._write_mgpo_raw_anchors, inputs, outputs, gts, scores, extras,
+            dump_path, self.global_steps
+        )
+        self._dump_futures.append(future)
+
     def _dump_generations(self, inputs, outputs, gts, scores, reward_extra_infos_dict, dump_path):
         """Dump rollout/validation samples as JSONL asynchronously."""
         global_steps = self.global_steps
@@ -523,7 +674,11 @@ class RayPPOTrainer:
         """
         with marked_timer("dump_rollout_generations", timing_raw, color="green"):
             inputs = self.tokenizer.batch_decode(batch.batch["prompts"], skip_special_tokens=True)
-            outputs = self.tokenizer.batch_decode(batch.batch["responses"], skip_special_tokens=True)
+            # C5/C5P uses registered special tokens (<protein_structure>,
+            # <dplm2_####>, and <plddt_N>) as part of the output grammar.
+            # Keep them in the persisted rollout so the artifact reflects the
+            # text that the reward parser actually scored.
+            outputs = self.tokenizer.batch_decode(batch.batch["responses"], skip_special_tokens=False)
             scores = batch.batch["token_level_scores"].sum(-1).cpu().tolist()
             sample_gts = [item.non_tensor_batch.get("reward_model", {}).get("ground_truth", None) for item in batch]
 
@@ -593,6 +748,1186 @@ class RayPPOTrainer:
         batch_reward = self.reward_loop_manager.compute_rm_score(batch)
         return batch_reward
 
+    @staticmethod
+    def _log_reward_component_snapshot(batch: DataProto, metrics: dict[str, Any], prefix: str) -> None:
+        """Log reward components for the raw rollout population.
+
+        MuPO/MGPO replace or augment the eight sampled anchors before the main
+        training reward is computed.  The generic ``reward/*`` metrics are
+        therefore final mixed-batch values, while Swift's corresponding GRPO
+        metrics are anchor values.  Keep both populations auditable and expose
+        valid-structure means separately from the zero-filled all-row means.
+        """
+        values_by_key = batch.non_tensor_batch
+        component_keys = (
+            "score", "weighted_total", "token_acc", "token_match_count", "token_overlap",
+            "lddt_ca", "tm_align", "format", "token_acc_zero_structural_positive",
+            "fullres_length_match", "structural_score_attempted", "tm_align_zero",
+            "response_structure_block_count", "response_has_complete_structure",
+        )
+        arrays: dict[str, np.ndarray] = {}
+        response_mask = batch.batch.get("response_mask")
+        responses = batch.batch.get("responses")
+        if response_mask is not None and responses is not None:
+            try:
+                lengths = response_mask.detach().sum(dim=-1).cpu().numpy().astype(np.float64)
+                cap = float(responses.shape[-1])
+                if lengths.size and cap > 0:
+                    metrics[f"reward/{prefix}/response_length_mean"] = float(lengths.mean())
+                    metrics[f"reward/{prefix}/response_length_median"] = float(np.median(lengths))
+                    metrics[f"reward/{prefix}/response_length_cap_fraction"] = float(
+                        np.mean(lengths >= cap)
+                    )
+            except (AttributeError, TypeError, ValueError):
+                pass
+        for key in component_keys:
+            if key not in values_by_key:
+                continue
+            try:
+                values = np.asarray(values_by_key[key], dtype=np.float64).reshape(-1)
+            except (TypeError, ValueError):
+                continue
+            finite = np.isfinite(values)
+            if not finite.any():
+                continue
+            arrays[key] = values
+            metrics[f"reward/{prefix}/{key}"] = float(values[finite].mean())
+
+        # Structural scorers return zero for malformed or length-mismatched
+        # C5 outputs.  Report the conditional mean as well, otherwise a change
+        # in C5 completion rate is indistinguishable from a change in structure
+        # quality and cannot be compared with Swift's rollout metrics.
+        match = arrays.get("fullres_length_match")
+        if match is None:
+            return
+        valid = np.isfinite(match) & (match > 0.5)
+        if not valid.any():
+            return
+        for key in (
+            "token_acc",
+            "token_match_count",
+            "token_overlap",
+            "token_acc_zero_structural_positive",
+            "lddt_ca",
+            "tm_align",
+            "weighted_total",
+            "score",
+        ):
+            values = arrays.get(key)
+            if values is None:
+                continue
+            n = min(values.size, valid.size)
+            valid_values = values[:n][valid[:n] & np.isfinite(values[:n])]
+            if valid_values.size:
+                metrics[f"reward/{prefix}_valid/{key}"] = float(valid_values.mean())
+
+    def _replace_mgpo_completion(self, row: DataProto, completion: str) -> DataProto:
+        """Replace one response while keeping all padded model inputs aligned."""
+        if len(row) != 1:
+            raise ValueError("MGPO completion replacement expects exactly one row")
+        row.meta_info = dict(row.meta_info)
+        encoded = self.tokenizer.encode(completion, add_special_tokens=False)
+        max_response_length = row.batch["responses"].shape[-1]
+        if not encoded or len(encoded) > max_response_length:
+            raise ValueError(
+                f"MGPO mutant token length {len(encoded)} does not fit response length {max_response_length}"
+            )
+        device = row.batch["responses"].device
+        token_ids = torch.as_tensor(encoded, dtype=row.batch["responses"].dtype, device=device)
+        pad_token_id = self.tokenizer.pad_token_id
+        if pad_token_id is None:
+            raise ValueError("MGPO requires a tokenizer pad_token_id")
+
+        row.batch["responses"].fill_(pad_token_id)
+        row.batch["responses"][0, : len(encoded)] = token_ids
+        row.batch["input_ids"][0, -max_response_length:] = row.batch["responses"][0]
+        row.batch["attention_mask"][0, -max_response_length:] = 0
+        row.batch["attention_mask"][0, -max_response_length : -max_response_length + len(encoded)] = 1
+        row.batch["response_mask"] = row.batch["attention_mask"][:, -max_response_length:].clone()
+
+        if "position_ids" in row.batch:
+            position_ids = row.batch["position_ids"]
+            if position_ids.shape[-1] != row.batch["attention_mask"].shape[-1]:
+                raise ValueError(
+                    "MuPO completion replacement requires position_ids and attention_mask "
+                    f"to share sequence length, got {tuple(position_ids.shape)} and "
+                    f"{tuple(row.batch['attention_mask'].shape)}"
+                )
+            # Qwen3.5 exposes text-only M-RoPE position ids with extra rope
+            # dimensions (for example [batch, 3, seq_len]).  Rebuild the
+            # one-dimensional text positions from the updated mask, then
+            # broadcast them back to the exact rank/prefix shape supplied by
+            # the model.  This is the same representation used by verl's
+            # padding path and keeps every rope axis identical for text-only
+            # samples.
+            row.batch["position_ids"] = build_padding_position_ids(
+                position_ids,
+                row.batch["attention_mask"][0],
+            )
+        if "rm_scores" in row.batch:
+            del row.batch["rm_scores"]
+        for key in row.meta_info.get("reward_extra_keys", []):
+            row.non_tensor_batch.pop(key, None)
+        row.meta_info.pop("reward_extra_keys", None)
+        return row
+
+    def _canonicalize_anchor_batch(
+        self,
+        batch: DataProto,
+        grouped_rows: dict[Any, list[int]],
+        expected_sequences: dict[Any, str],
+    ) -> tuple[DataProto, int, int]:
+        """Normalize sampled anchors to the Swift three-block C5 contract.
+
+        Rollout responses are padded tensors, so simply canonicalizing a copy
+        for mutation parents is not enough: the original malformed anchor was
+        still entering the final PPO batch.  That produced the characteristic
+        MuPO/MGPO bimodal lengths (canonical mutant rows plus repeated,
+        max-length anchor rows).  Rewrite every recoverable anchor in-place,
+        preserving the prompt and all batch metadata, then let the caller
+        rescore the changed population.
+        """
+        repaired = 0
+        invalid = 0
+        raw_dump_dir = self.config.trainer.get("mgpo_raw_anchor_data_dir", None)
+        mupo_objective = str(self.config.algorithm.get("mupo", {}).get("objective", "")).lower()
+        if raw_dump_dir and mupo_objective == "mgpo":
+            self._dump_mgpo_raw_anchors(batch, raw_dump_dir)
+        for group_id, rows in grouped_rows.items():
+            expected_sequence = expected_sequences[group_id]
+            for row_index in rows:
+                row = batch.select_idxs([row_index])
+                valid_length = int(row.batch["response_mask"][0].sum().item())
+                decoded = self.tokenizer.decode(
+                    row.batch["responses"][0, :valid_length].tolist(), skip_special_tokens=False
+                )
+                try:
+                    canonical, _ = canonicalize_c5_completion(decoded, expected_sequence)
+                except ValueError:
+                    invalid += 1
+                    continue
+                if canonical == decoded:
+                    continue
+                updated = self._replace_mgpo_completion(row, canonical)
+                for key in batch.batch.keys():
+                    if key in updated.batch:
+                        batch.batch[key][row_index] = updated.batch[key][0]
+                repaired += 1
+        if repaired:
+            print(
+                f"[C5] canonicalized sampled anchors repaired={repaired} invalid={invalid} "
+                f"total={len(batch)}; rescoring canonical anchors before evolution",
+                flush=True,
+            )
+        return batch, repaired, invalid
+
+    def _score_mgpo_batch(self, batch: DataProto) -> DataProto:
+        # ``use_rm`` only means that a standalone neural reward-model worker is
+        # configured.  MGPO also supports the colocated reward loop backed by a
+        # custom reward function, which is the DPLM2 setup used by our jobs.
+        # RewardLoopManager is initialized for both modes.
+        if self.reward_loop_manager is None:
+            raise ValueError("MGPO evolution requires the colocated reward loop to score every generation")
+        if "rm_scores" in batch.batch:
+            del batch.batch["rm_scores"]
+        reward_output = self._compute_reward_colocate(batch)
+
+        # Agent-loop rollouts may already carry reward extras (including the
+        # conventional ``score`` field).  MGPO deliberately re-scores anchors
+        # and every mutant generation, so those values are stale.  DataProto's
+        # union is intentionally strict and rejects unequal duplicate keys;
+        # replace exactly the keys produced by this scoring pass instead of
+        # attempting to union old and new rewards.
+        for key in reward_output.non_tensor_batch:
+            batch.non_tensor_batch.pop(key, None)
+        batch.meta_info.pop("reward_extra_keys", None)
+        return batch.union(reward_output)
+
+    def _evolve_mupo_sft_batch(self, anchor_batch: DataProto, mupo_config, metrics: dict[str, Any]) -> DataProto:
+        """Run the nine Swift MuPO searches using prompt-aligned C5P mutations.
+
+        Every strategy operates on the decoded full-resolution DPLM2 LFQ path.
+        The prompt amino-acid sequence and non-structure response text are
+        immutable; only the final full-resolution C5P path is replaced before
+        retokenization.  Mutants are scored during evolution and only
+        reward-improving final survivors receive positive-only SFT loss.
+        """
+        strategy = str(mupo_config.get("strategy", "standard_ga"))
+        generations = int(mupo_config.get("evolution_generations", 8))
+        children = int(mupo_config.get("children_per_group", 8))
+        if generations < 1 or children != 8:
+            raise ValueError("production MuPO requires >=1 generations and exactly 8 children per prompt")
+
+        group_ids = list(anchor_batch.non_tensor_batch["uid"])
+        grouped_rows: dict[Any, list[int]] = defaultdict(list)
+        for row_index, group_id in enumerate(group_ids):
+            grouped_rows[group_id].append(row_index)
+        if any(len(rows) != 8 for rows in grouped_rows.values()):
+            sizes = sorted({len(rows) for rows in grouped_rows.values()})
+            raise ValueError(f"MuPO requires exactly 8 rollout anchors per prompt; observed {sizes}")
+
+        extra_infos = anchor_batch.non_tensor_batch.get("extra_info")
+        if extra_infos is None or len(extra_infos) != len(anchor_batch):
+            raise ValueError("MuPO requires extra_info.seq for every rollout anchor")
+        expected_sequences = {}
+        for group_id, rows in grouped_rows.items():
+            sequences = {
+                str(extra_infos[row]["seq"])
+                for row in rows
+                if isinstance(extra_infos[row], dict) and extra_infos[row].get("seq")
+            }
+            if len(sequences) != 1:
+                raise ValueError(f"MuPO prompt {group_id!r} does not have one fixed amino-acid sequence")
+            expected_sequences[group_id] = sequences.pop()
+
+        if "response_mask" not in anchor_batch.batch:
+            anchor_batch.batch["response_mask"] = compute_response_mask(anchor_batch)
+        anchor_batch = self._score_mgpo_batch(anchor_batch)
+        self._log_reward_component_snapshot(anchor_batch, metrics, "raw_anchor")
+        anchor_batch, pre_repaired_anchor_count, pre_invalid_anchor_count = self._canonicalize_anchor_batch(
+            anchor_batch, grouped_rows, expected_sequences
+        )
+        if pre_repaired_anchor_count:
+            anchor_batch = self._score_mgpo_batch(anchor_batch)
+        self._log_reward_component_snapshot(anchor_batch, metrics, "anchor")
+        populations = {}
+        archives = {group_id: [] for group_id in grouped_rows}
+        seen_paths = {}
+        qd_archives = {}
+        initial_means = {}
+        initial_mins = {}
+        method_states = {}
+        invalid_groups = set()
+        skipped_groups: dict[Any, str] = {}
+        mutation_failed_groups = set()
+        order = 0
+        invalid_anchor_count = pre_invalid_anchor_count
+        repaired_anchor_count = pre_repaired_anchor_count
+        valid_anchor_indices_by_group: dict[Any, set[int]] = {}
+        for group_id, rows in grouped_rows.items():
+            valid_population = []
+            valid_local_indices: set[int] = set()
+            for local_index, row_index in enumerate(rows):
+                row = anchor_batch.select_idxs([row_index])
+                valid_length = int(row.batch["response_mask"][0].sum().item())
+                decoded = self.tokenizer.decode(
+                    row.batch["responses"][0, :valid_length].tolist(), skip_special_tokens=False
+                )
+                try:
+                    completion, path = canonicalize_c5_completion(decoded, expected_sequences[group_id])
+                except ValueError as exc:
+                    invalid_anchor_count += 1
+                    print(
+                        f"[MuPO] quarantined invalid anchor prompt={group_id!r} index={local_index} "
+                        f"blocks={decoded.count('<protein_structure>')}/"
+                        f"{decoded.count('</protein_structure>')} error={exc!r} "
+                        f"completion_prefix={decoded[:512]!r}",
+                        flush=True,
+                    )
+                    continue
+                if completion != decoded:
+                    repaired_anchor_count += 1
+                valid_population.append({
+                    "batch": row,
+                    "completion": completion,
+                    "path": tuple(path),
+                    "fitness": float(row.batch["rm_scores"].sum().item()),
+                    "root": local_index,
+                    "operator": "anchor",
+                    "generation": 0,
+                    "selection_reason": "anchor",
+                    "cluster_id": -1,
+                    "is_anchor": True,
+                    "order": order,
+                })
+                valid_local_indices.add(local_index)
+                order += 1
+            valid_anchor_indices_by_group[group_id] = valid_local_indices
+            if not valid_population:
+                # One malformed/overlong prompt must not kill the whole
+                # distributed step.  Keep its immutable eight PPO anchors in
+                # the final batch and fill the eight mutant slots with
+                # zero-weight no-op rows below.  The malformed responses are
+                # never admitted as evolutionary parents.
+                invalid_groups.add(group_id)
+                skipped_groups[group_id] = "all_anchors_invalid"
+                print(
+                    f"[MuPO] mutation_skipped prompt={group_id!r} "
+                    "reason=all_anchors_invalid valid_anchors=0/8 "
+                    "actor_rows_preserved=16 next_batch_rows_consumed=0",
+                    flush=True,
+                )
+                continue
+
+            # Sampling can occasionally emit one malformed C5 trajectory.  It
+            # remains an immutable PPO anchor, but must never become a mutant
+            # parent.  Refill the fixed eight-member evolutionary population
+            # with deterministic aliases of valid parents so every strategy
+            # retains its configured shape and reward budget.
+            population = list(valid_population)
+            refill_index = 0
+            while len(population) < 8:
+                source = valid_population[refill_index % len(valid_population)]
+                alias = dict(source)
+                alias["order"] = order
+                alias["operator"] = "valid_anchor_refill"
+                population.append(alias)
+                order += 1
+                refill_index += 1
+            populations[group_id] = population
+            paths = [record["path"] for record in population]
+            rewards = [record["fitness"] for record in population]
+            seen_paths[group_id] = set(paths)
+            qd_archives[group_id] = list(dict.fromkeys(paths))
+            initial_means[group_id] = float(np.mean(rewards))
+            initial_mins[group_id] = min(rewards)
+            best_index = max(range(8), key=lambda index: (rewards[index], -index))
+            density = float(np.mean([bit_density(path) for path in paths]))
+            method_states[group_id] = {
+                "aops_trials": {arm: 0 for arm in ("crossover", "lfq", "crf", "wide", "targeted")},
+                "aops_utility": {arm: 0.0 for arm in ("crossover", "lfq", "crf", "wide", "targeted")},
+                "mapx_initial_best": paths[best_index],
+                "mapx_initial_density": density,
+                "mapx_elites": {},
+            }
+            if strategy == "MAPX":
+                for record in population:
+                    cell = mapx_cell(record["path"], paths[best_index], density)
+                    incumbent = method_states[group_id]["mapx_elites"].get(cell)
+                    if incumbent is None or record["fitness"] > incumbent["fitness"]:
+                        method_states[group_id]["mapx_elites"][cell] = record
+
+        print(
+            f"[MuPO] anchor_parse total={len(anchor_batch)} "
+            f"repaired={repaired_anchor_count} invalid={invalid_anchor_count} "
+            f"all_invalid_prompts={len(invalid_groups)}",
+            flush=True,
+        )
+
+        evaluated_count = 0
+        accepted_count = 0
+        for generation in range(1, generations + 1):
+            if not populations:
+                break
+            pending = []
+            failed_this_generation = set()
+            for group_number, (group_id, population) in enumerate(populations.items()):
+                completions = [record["completion"] for record in population]
+                base_seed = int(
+                    mupo_config.get("seed", 0) + self.global_steps * 1_000_003
+                    + group_number * 10_007 + generation
+                )
+                state = method_states[group_id]
+                aops_arms = None
+                if strategy == "AOPS":
+                    arms = tuple(state["aops_trials"])
+                    shadow = dict(state["aops_trials"])
+                    total = sum(shadow.values())
+                    schedule = []
+                    for _ in range(children):
+                        untried = [arm for arm in arms if shadow[arm] == 0]
+                        if untried:
+                            arm = untried[0]
+                        else:
+                            arm = max(
+                                arms,
+                                key=lambda value: (
+                                    state["aops_utility"][value] / shadow[value]
+                                    + 0.20 * math.sqrt(math.log(max(total, 2)) / shadow[value]),
+                                    -arms.index(value),
+                                ),
+                            )
+                        schedule.append(arm)
+                        shadow[arm] += 1
+                        total += 1
+                    aops_arms = schedule
+
+                candidates = []
+                candidate_paths = set()
+                for attempt in range(16):
+                    kwargs = dict(
+                        operator="evolution",
+                        max_mutants=children,
+                        require_novel=True,
+                        seed=base_seed + attempt * 104_729,
+                        mut_type=strategy,
+                        expected_sequence=expected_sequences[group_id],
+                        aops_arms=aops_arms,
+                    )
+                    if strategy in {"BatchCluster-QD", "QDPP"}:
+                        batch_candidates = build_batch_cluster_mutant_completions(
+                            completions,
+                            candidate_pool_size=int(mupo_config.get("candidate_pool_size", 64)),
+                            parent_fitness=[record["fitness"] for record in population],
+                            **kwargs,
+                        )
+                    else:
+                        batch_candidates = build_mutant_completions(completions, **kwargs)
+                    for candidate in batch_candidates:
+                        path = tuple(final_dplm2_path(candidate.completion))
+                        if not path or path in seen_paths[group_id] or path in candidate_paths:
+                            continue
+                        candidates.append(candidate)
+                        candidate_paths.add(path)
+                        if len(candidates) == children:
+                            break
+                    if len(candidates) == children:
+                        break
+                if len(candidates) != children:
+                    reason = f"mutation_generation_failed_g{generation}_{len(candidates)}of{children}"
+                    skipped_groups[group_id] = reason
+                    mutation_failed_groups.add(group_id)
+                    failed_this_generation.add(group_id)
+                    print(
+                        f"[MuPO] mutation_skipped prompt={group_id!r} reason={reason} "
+                        f"strategy={strategy} actor_rows_preserved=16 next_batch_rows_consumed=0",
+                        flush=True,
+                    )
+                    continue
+                for candidate in candidates:
+                    source = population[candidate.parent_index]
+                    row = self._replace_mgpo_completion(source["batch"].select_idxs([0]), candidate.completion)
+                    pending.append({
+                        "batch": row,
+                        "completion": candidate.completion,
+                        "path": tuple(final_dplm2_path(candidate.completion)),
+                        "fitness": float("nan"),
+                        "root": source["root"],
+                        "operator": candidate.operator,
+                        "generation": generation,
+                        "selection_reason": candidate.selection_reason,
+                        "cluster_id": candidate.cluster_id,
+                        "is_anchor": False,
+                        "order": order,
+                        "group_id": group_id,
+                    })
+                    order += 1
+
+            for group_id in failed_this_generation:
+                populations.pop(group_id, None)
+            if not pending:
+                if not populations:
+                    break
+                continue
+
+            proposal_batch = DataProto.concat([record["batch"] for record in pending])
+            proposal_batch = self._score_mgpo_batch(proposal_batch)
+            for index, record in enumerate(pending):
+                record["batch"] = proposal_batch.select_idxs([index])
+                record["fitness"] = float(record["batch"].batch["rm_scores"].sum().item())
+                archives[record["group_id"]].append(record)
+                seen_paths[record["group_id"]].add(record["path"])
+            evaluated_count += len(pending)
+
+            for group_number, (group_id, population) in enumerate(list(populations.items())):
+                proposals = [record for record in pending if record["group_id"] == group_id]
+                combined = population + proposals
+                paths = [record["path"] for record in combined]
+                fitness = [record["fitness"] for record in combined]
+                parent_paths, proposal_paths = paths[:8], paths[8:]
+                parent_fitness, proposal_fitness = fitness[:8], fitness[8:]
+                selected_indices = None
+                if strategy == "seqQD":
+                    selection = select_sequential_qd_population(
+                        parent_paths, parent_fitness, proposal_paths, proposal_fitness,
+                        archive_paths=qd_archives[group_id],
+                        quality_floor=initial_mins[group_id],
+                        quality_slack=float(mupo_config.get("sequential_quality_slack", 0.03)),
+                        novelty_margin=float(mupo_config.get("sequential_novelty_margin", 0.002)),
+                        archive_add_margin=float(mupo_config.get("sequential_archive_add_margin", 0.01)),
+                        max_archive_size=int(mupo_config.get("sequential_max_archive_size", 64)),
+                    )
+                    selected_indices = selection.selected_indices
+                    qd_archives[group_id] = list(selection.archive_paths)
+                    for record, admission in zip(proposals, selection.proposal_admissions):
+                        record["selection_reason"] = admission or "qd_rejected"
+                elif strategy in {"BatchCluster-QD", "CAMP", "AOPS"}:
+                    progress = (generation - 1) / max(generations - 1, 1)
+                    slack = (
+                        float(mupo_config.get("quality_slack_start", 0.09))
+                        + progress * (
+                            float(mupo_config.get("quality_slack_end", 0.02))
+                            - float(mupo_config.get("quality_slack_start", 0.09))
+                        )
+                    )
+                    selection = select_batch_cluster_qd_population(
+                        parent_paths, parent_fitness, proposal_paths, proposal_fitness,
+                        quality_slots=int(mupo_config.get("quality_slots", 6)),
+                        quality_slack=slack,
+                        initial_mean=initial_means[group_id],
+                        initial_mean_slack=float(mupo_config.get("initial_mean_slack", 0.02)),
+                    )
+                    selected_indices = selection.selected_indices
+                elif strategy == "QDPP":
+                    selected_indices = select_qdpp_population(
+                        paths, fitness, 8, initial_mean=initial_means[group_id], generation=generation
+                    ).selected_indices
+                elif strategy == "ISLE":
+                    island_ids = [int(record["root"]) % 4 for record in combined]
+                    selected_indices = select_isle_population(paths, fitness, island_ids, 8).selected_indices
+                    for record, island in zip(combined, island_ids):
+                        record["cluster_id"] = island
+                elif strategy == "ELEX":
+                    novelty = [path_novelty(path, qd_archives[group_id]) for path in paths]
+                    selected_indices = epsilon_lexicase_indices(
+                        [fitness, novelty], 8,
+                        int(mupo_config.get("seed", 0) + self.global_steps * 1_000_003
+                            + group_number * 10_007 + generation),
+                    )
+                elif strategy == "MAPX":
+                    state = method_states[group_id]
+                    for record in combined:
+                        cell = mapx_cell(
+                            record["path"], state["mapx_initial_best"], state["mapx_initial_density"]
+                        )
+                        incumbent = state["mapx_elites"].get(cell)
+                        if incumbent is None or record["fitness"] > incumbent["fitness"]:
+                            state["mapx_elites"][cell] = record
+                        record["cluster_id"] = cell[0] * 4 + cell[1]
+                    chosen = sorted(
+                        state["mapx_elites"].values(), key=lambda record: (-record["fitness"], record["order"])
+                    )
+                    chosen_orders = {record["order"] for record in chosen}
+                    for record in sorted(combined, key=lambda value: (-value["fitness"], value["order"])):
+                        # Records contain DataProto/TensorDict values, whose
+                        # equality is tensor-valued and cannot be coerced to
+                        # bool by list membership.  ``order`` is the unique
+                        # identity assigned to every evolutionary record.
+                        if record["order"] not in chosen_orders:
+                            chosen.append(record)
+                            chosen_orders.add(record["order"])
+                        if len(chosen) == 8:
+                            break
+                    populations[group_id] = chosen[:8]
+                else:
+                    selected_indices = tuple(
+                        sorted(range(len(combined)), key=lambda index: (-fitness[index], combined[index]["order"]))[:8]
+                    )
+
+                if selected_indices is not None:
+                    populations[group_id] = [combined[index] for index in selected_indices]
+                selected_orders = {record["order"] for record in populations[group_id]}
+                accepted_count += sum(record["order"] in selected_orders for record in proposals)
+                if strategy == "AOPS":
+                    state = method_states[group_id]
+                    for record in proposals:
+                        label = record["operator"].split("aops_", 1)[-1]
+                        arm = label if label in state["aops_trials"] else "targeted"
+                        nearest = min(
+                            range(8),
+                            key=lambda index: normalized_lfq_distance(record["path"], parent_paths[index]),
+                        )
+                        utility = (
+                            record["fitness"] - parent_fitness[nearest]
+                            + 0.10 * normalized_lfq_distance(record["path"], parent_paths[nearest])
+                        )
+                        state["aops_trials"][arm] += 1
+                        state["aops_utility"][arm] += utility
+            print(
+                f"[MuPO] strategy={strategy} generation={generation}/{generations} "
+                f"evaluated={len(pending)} accepted_total={accepted_count}",
+                flush=True,
+            )
+
+        final_records = []
+        mutant_rewards = []
+        baseline_values = []
+        for group_id, rows in grouped_rows.items():
+            anchors = [anchor_batch.select_idxs([row_index]) for row_index in rows]
+            anchor_rewards = [float(row.batch["rm_scores"].sum().item()) for row in anchors]
+            top_count = max(1, (len(anchor_rewards) + 3) // 4)
+            baseline = sorted(anchor_rewards, reverse=True)[top_count - 1]
+            baseline_values.append(baseline)
+            for local_index, row in enumerate(anchors):
+                final_records.append({
+                    "batch": row, "is_mutant": False, "root": local_index,
+                    "operator": "anchor", "generation": 0, "selection_reason": "anchor",
+                    "cluster_id": -1, "fitness": anchor_rewards[local_index], "sft_weight": 0.0,
+                    "is_padding": local_index not in valid_anchor_indices_by_group.get(group_id, set()),
+                })
+
+            if group_id in skipped_groups:
+                # Preserve the fixed 16 rows/prompt actor batch without
+                # training on malformed completions or borrowing examples from
+                # the next dataloader batch.  These are padding slots, not
+                # mutations: their contents remain byte-identical to the
+                # corresponding sampled anchor and their SFT weight is zero.
+                for local_index, row in enumerate(anchors):
+                    final_records.append({
+                        "batch": row.select_idxs([0]), "is_mutant": True, "root": local_index,
+                        "operator": "skipped_prompt_padding", "generation": 0,
+                        "selection_reason": skipped_groups[group_id], "cluster_id": -1,
+                        "fitness": anchor_rewards[local_index], "sft_weight": 0.0,
+                        "is_padding": True,
+                    })
+                continue
+
+            survivors = [record for record in populations[group_id] if not record["is_anchor"]]
+            survivor_paths = {record["path"] for record in survivors}
+            for record in sorted(archives[group_id], key=lambda value: (-value["fitness"], value["order"])):
+                if record["path"] not in survivor_paths:
+                    survivors.append(record)
+                    survivor_paths.add(record["path"])
+                if len(survivors) == children:
+                    break
+            if len(survivors) < children:
+                raise RuntimeError(f"MuPO {strategy} has only {len(survivors)}/8 final unique mutants")
+            survivors = survivors[:children]
+            for record in survivors:
+                record = dict(record)
+                # Population/archive records use ``is_anchor`` internally;
+                # the final actor batch uses the public ``is_mutant`` flag.
+                # This must be set explicitly for every strategy, including
+                # seqQD paths selected directly from the population.
+                record["is_mutant"] = True
+                record["sft_weight"] = float(record["fitness"] > baseline)
+                record["is_padding"] = False
+                final_records.append(record)
+                mutant_rewards.append(record["fitness"])
+
+        expected_actor_rows = len(grouped_rows) * 16
+        if len(final_records) != expected_actor_rows:
+            raise ValueError(
+                f"MuPO fixed-step contract requires {expected_actor_rows} actor rows, got {len(final_records)}"
+            )
+        final_batch = DataProto.concat([record["batch"] for record in final_records])
+        output_group_sizes: dict[Any, int] = defaultdict(int)
+        for group_id in final_batch.non_tensor_batch["uid"]:
+            output_group_sizes[group_id] += 1
+        bad_group_sizes = {
+            group_id: output_group_sizes.get(group_id, 0)
+            for group_id in grouped_rows
+            if output_group_sizes.get(group_id, 0) != 16
+        }
+        unexpected_groups = set(output_group_sizes) - set(grouped_rows)
+        if bad_group_sizes or unexpected_groups:
+            raise ValueError(
+                "MuPO fixed-step contract changed prompt boundaries: "
+                f"bad_group_sizes={bad_group_sizes}, unexpected_groups={unexpected_groups}"
+            )
+        flags = np.asarray([record["is_mutant"] for record in final_records], dtype=bool)
+        padding_flags = np.asarray([record.get("is_padding", False) for record in final_records], dtype=bool)
+        effective_flags = flags & ~padding_flags
+        # Preserve the 16-row distributed batch contract without learning
+        # malformed or truncated sampled anchors. They remain bookkeeping rows
+        # but are masked from PPO, mutant SFT, KL and entropy.
+        if padding_flags.any():
+            final_batch.batch["response_mask"][
+                torch.as_tensor(padding_flags, device=final_batch.batch.device)
+            ] = False
+        weights = np.asarray([record["sft_weight"] for record in final_records], dtype=np.float32)
+        final_batch.non_tensor_batch.update({
+            "is_mutant": flags,
+            "parent_index": np.asarray([record["root"] for record in final_records], dtype=np.int64),
+            "mutation_operator": np.asarray([record["operator"] for record in final_records], dtype=object),
+            "mutation_generation": np.asarray([record["generation"] for record in final_records], dtype=np.int64),
+            "mutation_selection_reason": np.asarray(
+                [record.get("selection_reason", "") for record in final_records], dtype=object
+            ),
+            "mutation_cluster_id": np.asarray(
+                [record.get("cluster_id", -1) for record in final_records], dtype=np.int64
+            ),
+        })
+        final_batch.batch["mupo_is_mutant"] = torch.as_tensor(flags, device=final_batch.batch.device)
+        final_batch.batch["mupo_is_padding"] = torch.as_tensor(padding_flags, device=final_batch.batch.device)
+        final_batch.batch["mupo_sft_weight"] = torch.as_tensor(weights, device=final_batch.batch.device)
+        if "rollout_log_probs" in final_batch.batch:
+            del final_batch.batch["rollout_log_probs"]
+        metrics.update({
+            "mupo/mutant_count": float(effective_flags.sum()),
+            "mupo/mutant_fraction": float(effective_flags.mean()),
+            "mupo/positive_rate": float(weights[effective_flags].mean()) if effective_flags.any() else 0.0,
+            "mupo/skipped_prompt_count": float(len(skipped_groups)),
+            "mupo/skipped_prompt_fraction": float(len(skipped_groups) / max(len(grouped_rows), 1)),
+            "mupo/noop_padding_count": float(padding_flags.sum()),
+            "mupo/mutation_failed_prompt_fraction": float(
+                len(mutation_failed_groups) / max(len(grouped_rows), 1)
+            ),
+            "mupo/actor_rows": float(len(final_batch)),
+            "mupo/rows_per_prompt": 16.0,
+            "mupo/next_batch_rows_consumed": 0.0,
+            "mupo/anchor_baseline_mean": float(np.mean(baseline_values)),
+            "mupo/mutant_reward_mean": float(np.mean(mutant_rewards)) if mutant_rewards else 0.0,
+            "mupo/ga_generations": float(generations),
+            "mupo/ga_evaluated_count": float(evaluated_count),
+            "mupo/proposal_acceptance_rate": float(accepted_count / max(evaluated_count, 1)),
+            "mupo/repaired_anchor_fraction": float(repaired_anchor_count / max(len(anchor_batch), 1)),
+            "mupo/invalid_anchor_fraction": float(invalid_anchor_count / max(len(anchor_batch), 1)),
+            "mupo/invalid_prompt_fraction": float(len(invalid_groups) / max(len(grouped_rows), 1)),
+        })
+        print(
+            f"[MuPO] fixed_step_contract prompts={len(grouped_rows)} actor_rows={len(final_batch)} "
+            f"rows_per_prompt=16 effective_mutants={int(effective_flags.sum())} "
+            f"noop_padding={int(padding_flags.sum())} skipped_prompts={len(skipped_groups)} "
+            "next_batch_rows_consumed=0",
+            flush=True,
+        )
+        return final_batch
+
+    def _evolve_mgpo_batch(self, anchor_batch: DataProto, mupo_config, metrics: dict[str, Any]) -> DataProto:
+        """Run the Swift MGPO 8-anchor, 7x8-evaluation, 56-to-24 pipeline."""
+        mutation_build_seconds = 0.0
+        evolution_reward_seconds = 0.0
+        generations = int(mupo_config.get("mgpo_generations", 7))
+        mutants_per_generation = int(mupo_config.get("mgpo_mutants_per_generation", 8))
+        if generations != 7 or mutants_per_generation != 8:
+            raise ValueError("MGPO requires exactly 7 generations and 8 evaluated mutants per generation")
+        group_ids = list(anchor_batch.non_tensor_batch["uid"])
+        grouped_rows: dict[Any, list[int]] = defaultdict(list)
+        for row_index, group_id in enumerate(group_ids):
+            grouped_rows[group_id].append(row_index)
+        if any(len(rows) != 8 for rows in grouped_rows.values()):
+            sizes = sorted({len(rows) for rows in grouped_rows.values()})
+            raise ValueError(f"MGPO requires exactly 8 rollout anchors per prompt; observed group sizes {sizes}")
+
+        extra_infos = anchor_batch.non_tensor_batch.get("extra_info")
+        if extra_infos is None or len(extra_infos) != len(anchor_batch):
+            raise ValueError("MGPO requires extra_info.seq for every rollout anchor")
+        expected_sequences = {}
+        for group_id, rows in grouped_rows.items():
+            sequences = set()
+            for row_index in rows:
+                extra_info = extra_infos[row_index]
+                if not isinstance(extra_info, dict) or not extra_info.get("seq"):
+                    raise ValueError(f"MGPO prompt {group_id!r} is missing extra_info.seq")
+                sequences.add(str(extra_info["seq"]))
+            if len(sequences) != 1:
+                raise ValueError(f"MGPO prompt {group_id!r} has inconsistent prompt sequences")
+            expected_sequences[group_id] = sequences.pop()
+
+        if "response_mask" not in anchor_batch.batch:
+            anchor_batch.batch["response_mask"] = compute_response_mask(anchor_batch)
+        score_started = time.perf_counter()
+        anchor_batch = self._score_mgpo_batch(anchor_batch)
+        self._log_reward_component_snapshot(anchor_batch, metrics, "raw_anchor")
+        anchor_batch, pre_repaired_anchor_count, pre_invalid_anchor_count = self._canonicalize_anchor_batch(
+            anchor_batch, grouped_rows, expected_sequences
+        )
+        if pre_repaired_anchor_count:
+            anchor_batch = self._score_mgpo_batch(anchor_batch)
+        self._log_reward_component_snapshot(anchor_batch, metrics, "anchor")
+        evolution_reward_seconds += time.perf_counter() - score_started
+        records_by_group = {}
+        archives_by_group = {group_id: [] for group_id in grouped_rows}
+        seen_paths_by_group = {}
+        initial_means = {}
+        anchor_paths_by_group = {}
+        invalid_groups = set()
+        skipped_groups: dict[Any, str] = {}
+        mutation_failed_groups = set()
+        invalid_anchor_count = pre_invalid_anchor_count
+        repaired_anchor_count = pre_repaired_anchor_count
+        valid_anchor_indices_by_group: dict[Any, set[int]] = {}
+        order = 0
+        for group_id, rows in grouped_rows.items():
+            valid_population = []
+            valid_local_indices: set[int] = set()
+            valid_by_local_index = {}
+            for local_index, row_index in enumerate(rows):
+                row = anchor_batch.select_idxs([row_index])
+                valid_length = int(row.batch["response_mask"][0].sum().item())
+                completion = self.tokenizer.decode(
+                    row.batch["responses"][0, :valid_length].tolist(), skip_special_tokens=False
+                )
+                raw_completion = completion
+                try:
+                    completion, parsed_path = canonicalize_c5_completion(
+                        completion, expected_sequences[group_id]
+                    )
+                except ValueError as exc:
+                    invalid_anchor_count += 1
+                    print(
+                        f"[MGPO] quarantined invalid anchor prompt={group_id!r} index={local_index} "
+                        f"blocks={completion.count('<protein_structure>')}/"
+                        f"{completion.count('</protein_structure>')} error={exc!r} "
+                        f"completion_prefix={completion[:512]!r}",
+                        flush=True,
+                    )
+                    continue
+                if completion != raw_completion:
+                    repaired_anchor_count += 1
+                path = tuple(parsed_path)
+                fitness = float(row.batch["rm_scores"].sum().item())
+                record = {
+                    "batch": row,
+                    "completion": completion,
+                    "path": path,
+                    "fitness": fitness,
+                    "root": local_index,
+                    "operator": "anchor",
+                    "generation": 0,
+                    "order": order,
+                }
+                valid_population.append(record)
+                valid_by_local_index[local_index] = record
+                valid_local_indices.add(local_index)
+                order += 1
+            valid_anchor_indices_by_group[group_id] = valid_local_indices
+            if not valid_population:
+                invalid_groups.add(group_id)
+                skipped_groups[group_id] = "all_anchors_invalid"
+                print(
+                    f"[MGPO] mutation_skipped prompt={group_id!r} "
+                    "reason=all_anchors_invalid valid_anchors=0/8 "
+                    "actor_rows_preserved=32 next_batch_rows_consumed=0",
+                    flush=True,
+                )
+                continue
+
+            fallback_path = valid_population[0]["path"]
+            anchor_paths_by_group[group_id] = [
+                valid_by_local_index.get(local_index, {"path": fallback_path})["path"]
+                for local_index in range(8)
+            ]
+            population = list(valid_population)
+            refill_index = 0
+            while len(population) < 8:
+                source = valid_population[refill_index % len(valid_population)]
+                alias = dict(source)
+                alias["order"] = order
+                alias["operator"] = "valid_anchor_refill"
+                population.append(alias)
+                order += 1
+                refill_index += 1
+            records_by_group[group_id] = population
+            seen_paths_by_group[group_id] = {record["path"] for record in population}
+            initial_means[group_id] = sum(record["fitness"] for record in population) / len(population)
+
+        print(
+            f"[MGPO] anchor_parse total={len(anchor_batch)} "
+            f"repaired={repaired_anchor_count} invalid={invalid_anchor_count} "
+            f"all_invalid_prompts={len(invalid_groups)}",
+            flush=True,
+        )
+
+        for generation in range(1, generations + 1):
+            if not records_by_group:
+                break
+            mutation_started = time.perf_counter()
+            pending = []
+            failed_this_generation = set()
+            for group_number, (group_id, population) in enumerate(records_by_group.items()):
+                seen_paths = seen_paths_by_group[group_id]
+                candidates = []
+                candidate_paths = set()
+                seed = int(mupo_config.get("seed", 0) + self.global_steps * 1_000_003
+                           + group_number * 10_007 + generation)
+                for attempt in range(16):
+                    batch_candidates = build_batch_cluster_mutant_completions(
+                        [record["completion"] for record in population],
+                        max_mutants=mutants_per_generation,
+                        candidate_pool_size=int(mupo_config.get("mgpo_candidate_pool_size", 64)),
+                        require_novel=True,
+                        seed=seed + attempt * 104_729,
+                        mut_type="BatchCluster-QD",
+                        expected_sequence=expected_sequences[group_id],
+                    )
+                    for candidate in batch_candidates:
+                        path = tuple(final_dplm2_path(candidate.completion))
+                        if not path or path in seen_paths or path in candidate_paths:
+                            continue
+                        candidates.append(candidate)
+                        candidate_paths.add(path)
+                        if len(candidates) == mutants_per_generation:
+                            break
+                    if len(candidates) == mutants_per_generation:
+                        break
+                if len(candidates) != mutants_per_generation:
+                    reason = (
+                        f"mutation_generation_failed_g{generation}_"
+                        f"{len(candidates)}of{mutants_per_generation}"
+                    )
+                    skipped_groups[group_id] = reason
+                    mutation_failed_groups.add(group_id)
+                    failed_this_generation.add(group_id)
+                    print(
+                        f"[MGPO] mutation_skipped prompt={group_id!r} reason={reason} "
+                        "strategy=BatchCluster-QD actor_rows_preserved=32 "
+                        "next_batch_rows_consumed=0",
+                        flush=True,
+                    )
+                    continue
+                for candidate in candidates:
+                    source = population[candidate.parent_index]
+                    row = self._replace_mgpo_completion(
+                        source["batch"].select_idxs([0]), candidate.completion
+                    )
+                    pending.append({
+                        "batch": row,
+                        "completion": candidate.completion,
+                        "path": tuple(final_dplm2_path(candidate.completion)),
+                        "root": source["root"],
+                        "operator": f"ga:{candidate.operator}",
+                        "generation": generation,
+                        "order": order,
+                        "group_id": group_id,
+                    })
+                    order += 1
+
+            mutation_build_seconds += time.perf_counter() - mutation_started
+
+            for group_id in failed_this_generation:
+                records_by_group.pop(group_id, None)
+            if not pending:
+                if not records_by_group:
+                    break
+                continue
+
+            proposal_batch = DataProto.concat([record["batch"] for record in pending])
+            score_started = time.perf_counter()
+            proposal_batch = self._score_mgpo_batch(proposal_batch)
+            evolution_reward_seconds += time.perf_counter() - score_started
+            for index, record in enumerate(pending):
+                record["batch"] = proposal_batch.select_idxs([index])
+                record["fitness"] = float(record["batch"].batch["rm_scores"].sum().item())
+                archives_by_group[record["group_id"]].append(record)
+                seen_paths_by_group[record["group_id"]].add(record["path"])
+
+            for group_id, population in records_by_group.items():
+                proposals = [record for record in pending if record["group_id"] == group_id]
+                combined = population + proposals
+                progress = (generation - 1) / max(generations - 1, 1)
+                quality_slack = (
+                    float(mupo_config.get("mgpo_quality_slack_start", 0.09))
+                    + progress * (
+                        float(mupo_config.get("mgpo_quality_slack_end", 0.02))
+                        - float(mupo_config.get("mgpo_quality_slack_start", 0.09))
+                    )
+                )
+                selection = select_batch_cluster_qd_population(
+                    [record["path"] for record in population],
+                    [record["fitness"] for record in population],
+                    [record["path"] for record in proposals],
+                    [record["fitness"] for record in proposals],
+                    quality_slots=int(mupo_config.get("mgpo_quality_slots", 6)),
+                    quality_slack=quality_slack,
+                    initial_mean=initial_means[group_id],
+                    initial_mean_slack=float(mupo_config.get("mgpo_initial_mean_slack", 0.02)),
+                )
+                records_by_group[group_id] = [combined[index] for index in selection.selected_indices]
+
+            print(
+                f"[MGPO] generation={generation}/{generations} "
+                f"evaluated={len(pending)} cumulative_per_prompt={generation * mutants_per_generation}",
+                flush=True,
+            )
+
+        final_records = []
+        mutant_pool_sizes = []
+        pseudo_ratios = []
+        group_weight_sums = []
+        for group_id, anchor_rows in grouped_rows.items():
+            # Survival may remove anchors; recover the immutable eight anchor rows from the scored batch.
+            anchors = []
+            for local_index, row_index in enumerate(anchor_rows):
+                row = anchor_batch.select_idxs([row_index])
+                valid_length = int(row.batch["response_mask"][0].sum().item())
+                completion = self.tokenizer.decode(
+                    row.batch["responses"][0, :valid_length].tolist(), skip_special_tokens=False
+                )
+                anchors.append({
+                    "batch": row,
+                    "completion": completion,
+                    # Invalid sampled anchors stay in PPO, but never become
+                    # mutation parents.  This fallback is used only for MGPO
+                    # distance bookkeeping against the 56 valid mutants.
+                    "path": anchor_paths_by_group.get(group_id, [()] * 8)[local_index],
+                    "fitness": float(row.batch["rm_scores"].sum().item()),
+                    "root": local_index,
+                    "operator": "anchor",
+                    "generation": 0,
+                    # A malformed rollout must never be trained back into the
+                    # actor.  It remains in the fixed 8-anchor slot, but its
+                    # response is masked as padding; otherwise MGPO learns
+                    # from the very truncated/misaligned C5 text that caused
+                    # the parser failure and the invalid fraction compounds.
+                    "is_padding": local_index not in valid_anchor_indices_by_group.get(group_id, set()),
+                })
+            if group_id in skipped_groups:
+                # MGPO normally emits 8 anchors + 24 selected mutants.  Keep
+                # that exact shape for distributed batching, but make the 24
+                # padding slots mathematically neutral, exclude every malformed
+                # response from mutation, and never borrow rows from the next
+                # dataloader batch.  Padding contents are byte-identical to the
+                # sampled anchors and are not treated as mutation results.
+                for record in anchors:
+                    record.update({
+                        "is_mutant": False,
+                        # All eight anchors are invalid in this branch.  Keep
+                        # their rows for the fixed-step contract, but make
+                        # them gradient-neutral along with the 24 mutant
+                        # padding rows.
+                        "is_padding": True,
+                        "mgpo_advantage": 0.0,
+                        "mgpo_group_weight": 0.0,
+                        "mgpo_offpolicy_weight": 1.0,
+                        "mgpo_pseudo_ratio": 1.0,
+                        "mgpo_cluster": -1,
+                    })
+                    final_records.append(record)
+                for position in range(24):
+                    record = dict(anchors[position % len(anchors)])
+                    record["batch"] = record["batch"].select_idxs([0])
+                    record.update({
+                        "is_mutant": True,
+                        "is_padding": True,
+                        "operator": "skipped_prompt_padding",
+                        "selection_reason": skipped_groups[group_id],
+                        "mgpo_advantage": 0.0,
+                        "mgpo_group_weight": 0.0,
+                        "mgpo_offpolicy_weight": 1.0,
+                        "mgpo_pseudo_ratio": 1.0,
+                        "mgpo_cluster": -1,
+                    })
+                    final_records.append(record)
+                continue
+
+            archive = archives_by_group[group_id]
+            expected_pool = generations * mutants_per_generation
+            if len(archive) != expected_pool or len({record["path"] for record in archive}) != expected_pool:
+                raise ValueError(f"MGPO prompt {group_id!r} does not have 56 unique evaluated mutants")
+            selection = select_mgpo_mutant_groups(
+                [record["path"] for record in archive],
+                [record["fitness"] for record in archive],
+                [record["root"] for record in archive],
+                [record["path"] for record in anchors],
+                [record["fitness"] for record in anchors],
+                num_groups=int(mupo_config.get("mgpo_num_groups", 3)),
+                samples_per_group=int(mupo_config.get("mgpo_samples_per_group", 8)),
+                group_weight_floor=float(mupo_config.get("mgpo_group_weight_floor", 0.2)),
+                median_pseudo_ratio=float(mupo_config.get("mgpo_median_pseudo_ratio", 0.5)),
+                epsilon=float(mupo_config.get("mgpo_advantage_epsilon", 1e-4)),
+            )
+            use_pseudo_importance = bool(mupo_config.get("mgpo_use_pseudo_importance", False))
+            for record in anchors:
+                record.update({
+                    "is_mutant": False,
+                    "is_padding": False,
+                    "mgpo_advantage": 0.0,
+                    "mgpo_group_weight": selection.group_weights[0],
+                    "mgpo_offpolicy_weight": 1.0,
+                    "mgpo_pseudo_ratio": 1.0,
+                    "mgpo_cluster": -1,
+                })
+                if record["root"] not in valid_anchor_indices_by_group.get(group_id, set()):
+                    record["is_padding"] = True
+                    record["mgpo_group_weight"] = 0.0
+                final_records.append(record)
+            for position, archive_index in enumerate(selection.selected_indices):
+                record = dict(archive[archive_index])
+                cluster = selection.assignments[archive_index]
+                record.update({
+                    "is_mutant": True,
+                    "is_padding": False,
+                    "mgpo_advantage": selection.advantages[position],
+                    "mgpo_group_weight": selection.group_weights[cluster + 1],
+                    # Mutants are synthesized after rollout and therefore have
+                    # no observed behavior-policy probability. A distance-based
+                    # pseudo importance ratio is diagnostic only by default;
+                    # multiplying it into negative advantages systematically
+                    # attenuated MGPO learning in earlier runs.
+                    "mgpo_offpolicy_weight": (
+                        selection.negative_offpolicy_weights[position]
+                        if use_pseudo_importance else 1.0
+                    ),
+                    "mgpo_pseudo_ratio": selection.pseudo_importance_ratios[position],
+                    "mgpo_cluster": cluster,
+                })
+                final_records.append(record)
+            mutant_pool_sizes.append(len(archive))
+            pseudo_ratios.extend(selection.pseudo_importance_ratios)
+            group_weight_sums.append(sum(selection.group_weights))
+
+        expected_actor_rows = len(grouped_rows) * 32
+        if len(final_records) != expected_actor_rows:
+            raise ValueError(
+                f"MGPO fixed-step contract requires {expected_actor_rows} actor rows, got {len(final_records)}"
+            )
+        final_batch = DataProto.concat([record["batch"] for record in final_records])
+        output_group_sizes: dict[Any, int] = defaultdict(int)
+        for group_id in final_batch.non_tensor_batch["uid"]:
+            output_group_sizes[group_id] += 1
+        bad_group_sizes = {
+            group_id: output_group_sizes.get(group_id, 0)
+            for group_id in grouped_rows
+            if output_group_sizes.get(group_id, 0) != 32
+        }
+        unexpected_groups = set(output_group_sizes) - set(grouped_rows)
+        if bad_group_sizes or unexpected_groups:
+            raise ValueError(
+                "MGPO fixed-step contract changed prompt boundaries: "
+                f"bad_group_sizes={bad_group_sizes}, unexpected_groups={unexpected_groups}"
+            )
+        flags = np.asarray([record["is_mutant"] for record in final_records], dtype=bool)
+        padding_flags = np.asarray([record.get("is_padding", False) for record in final_records], dtype=bool)
+        effective_flags = flags & ~padding_flags
+        # Make the same mask visible to advantage computation.  The policy
+        # loss also consumes mgpo_is_padding, but zeroing response_mask here
+        # prevents malformed anchors from entering the anchor mean/std before
+        # the loss mask is applied.
+        if padding_flags.any():
+            final_batch.batch["response_mask"][torch.as_tensor(padding_flags, device=final_batch.batch.device)] = False
+        final_batch.non_tensor_batch.update({
+            "is_mutant": flags,
+            "parent_index": np.asarray([record.get("root", -1) for record in final_records], dtype=np.int64),
+            "mutation_operator": np.asarray([record["operator"] for record in final_records], dtype=object),
+            "mutation_generation": np.asarray([record["generation"] for record in final_records], dtype=np.int64),
+            "mgpo_advantage": np.asarray([record["mgpo_advantage"] for record in final_records], dtype=np.float32),
+            "mgpo_group_weight": np.asarray(
+                [record["mgpo_group_weight"] for record in final_records], dtype=np.float32
+            ),
+            "mgpo_offpolicy_weight": np.asarray(
+                [record["mgpo_offpolicy_weight"] for record in final_records], dtype=np.float32
+            ),
+            "mgpo_pseudo_ratio": np.asarray(
+                [record["mgpo_pseudo_ratio"] for record in final_records], dtype=np.float32
+            ),
+            "mgpo_cluster": np.asarray([record["mgpo_cluster"] for record in final_records], dtype=np.int64),
+        })
+        final_batch.batch["mgpo_is_mutant"] = torch.as_tensor(flags, device=final_batch.batch.device)
+        final_batch.batch["mgpo_is_padding"] = torch.as_tensor(padding_flags, device=final_batch.batch.device)
+        if "rollout_log_probs" in final_batch.batch:
+            del final_batch.batch["rollout_log_probs"]
+        print(
+            f"[MGPO] final_actor_rows={len(final_batch)} prompts={len(grouped_rows)} "
+            f"rows_per_prompt={len(final_batch) // max(len(grouped_rows), 1)} "
+            f"effective_mutants={int(effective_flags.sum())} noop_padding={int(padding_flags.sum())} "
+            f"skipped_prompts={len(skipped_groups)} next_batch_rows_consumed=0 "
+            f"forward_micro_batch_cap={self.config.actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu}",
+            flush=True,
+        )
+        metrics.update({
+            "mgpo/pool_size": float(np.mean(mutant_pool_sizes)) if mutant_pool_sizes else 0.0,
+            "mgpo/selected_size": 24.0,
+            "mgpo/effective_selected_count": float(effective_flags.sum()),
+            "mgpo/pseudo_ratio_mean": float(np.mean(pseudo_ratios)) if pseudo_ratios else 0.0,
+            "mgpo/group_weight_sum": float(np.mean(group_weight_sums)) if group_weight_sums else 0.0,
+            "mgpo/mutation_build_seconds": mutation_build_seconds,
+            "mgpo/evolution_reward_seconds": evolution_reward_seconds,
+            "mupo/mutant_fraction": float(effective_flags.mean()),
+            "mupo/mutant_count": float(effective_flags.sum()),
+            "mupo/skipped_prompt_count": float(len(skipped_groups)),
+            "mupo/skipped_prompt_fraction": float(len(skipped_groups) / max(len(grouped_rows), 1)),
+            "mupo/noop_padding_count": float(padding_flags.sum()),
+            "mupo/invalid_anchor_padding_count": float(
+                sum(
+                    record.get("is_padding", False)
+                    and not record.get("is_mutant", False)
+                    for record in final_records
+                )
+            ),
+            "mupo/mutation_failed_prompt_fraction": float(
+                len(mutation_failed_groups) / max(len(grouped_rows), 1)
+            ),
+            "mupo/actor_rows": float(len(final_batch)),
+            "mupo/rows_per_prompt": 32.0,
+            "mupo/next_batch_rows_consumed": 0.0,
+            "mupo/repaired_anchor_fraction": float(repaired_anchor_count / max(len(anchor_batch), 1)),
+            "mupo/invalid_anchor_fraction": float(invalid_anchor_count / max(len(anchor_batch), 1)),
+            "mupo/invalid_prompt_fraction": float(len(invalid_groups) / max(len(grouped_rows), 1)),
+        })
+        return final_batch
+
     def _validate(self, merged: bool = False):
         data_source_lst = []
         reward_extra_infos_dict: dict[str, list] = defaultdict(list)
@@ -656,7 +1991,8 @@ class RayPPOTrainer:
 
             # Store generated outputs
             output_ids = test_output_gen_batch.batch["responses"]
-            output_texts = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in output_ids]
+            # Preserve C5P structural/confidence tokens in validation samples.
+            output_texts = [self.tokenizer.decode(ids, skip_special_tokens=False) for ids in output_ids]
             sample_outputs.extend(output_texts)
 
             test_batch = test_batch.union(test_output_gen_batch)
@@ -1119,20 +2455,22 @@ class RayPPOTrainer:
     def _start_profiling(self, do_profile: bool) -> None:
         """Start profiling for all worker groups if profiling is enabled."""
         if do_profile:
-            self.actor_rollout_wg.start_profile(role="e2e", profile_step=self.global_steps)
-            if self.use_reference_policy:
-                self.ref_policy_wg.start_profile(profile_step=self.global_steps)
-            if self.use_critic:
-                self.critic_wg.start_profile(profile_step=self.global_steps)
+            with self._get_detail_time_recorder().timer("profile/worker_start", color="red"):
+                self.actor_rollout_wg.start_profile(role="e2e", profile_step=self.global_steps)
+                if self.use_reference_policy:
+                    self.ref_policy_wg.start_profile(profile_step=self.global_steps)
+                if self.use_critic:
+                    self.critic_wg.start_profile(profile_step=self.global_steps)
 
     def _stop_profiling(self, do_profile: bool) -> None:
         """Stop profiling for all worker groups if profiling is enabled."""
         if do_profile:
-            self.actor_rollout_wg.stop_profile()
-            if self.use_reference_policy:
-                self.ref_policy_wg.stop_profile()
-            if self.use_critic:
-                self.critic_wg.stop_profile()
+            with self._get_detail_time_recorder().timer("profile/worker_stop", color="red"):
+                self.actor_rollout_wg.stop_profile()
+                if self.use_reference_policy:
+                    self.ref_policy_wg.stop_profile()
+                if self.use_critic:
+                    self.critic_wg.stop_profile()
 
     def _get_dp_size(self, worker_group, role: str) -> int:
         """Get data parallel size from worker group dispatch info.
@@ -1299,54 +2637,98 @@ class RayPPOTrainer:
         old_log_prob = DataProto.from_tensordict(old_log_prob)
         return old_log_prob, old_log_prob_mfu
 
-    def _update_actor(self, batch: DataProto) -> DataProto:
-        rollout_config = self.config.actor_rollout_ref.rollout
-        batch.meta_info["multi_turn"] = rollout_config.multi_turn.enable
-        # TODO: Make "temperature" single source of truth from generation.
-        batch.meta_info["temperature"] = rollout_config.temperature
-        # update actor
-        batch_td = batch.to_tensordict()
-        # step 2: convert from padding to no-padding
-        batch_td = left_right_2_no_padding(batch_td)
-        calculate_entropy = self.config.actor_rollout_ref.actor.calculate_entropy or (
-            self.config.actor_rollout_ref.actor.entropy_coeff != 0.0
-        )
-        distillation_use_topk = (
-            self.distillation_config.distillation_loss.loss_settings.use_topk
-            if is_distillation_enabled(self.config.get("distillation"))
-            else False
-        )
-        distillation_only = False  # distillation_only flag means we can skip policy loss and reduce mem footprint
-        if is_distillation_enabled(self.config.get("distillation")):
-            distillation_loss_cfg = self.distillation_config.distillation_loss
-            distillation_only = (
-                distillation_use_topk
-                and not distillation_loss_cfg.use_task_rewards
-                and not distillation_loss_cfg.use_policy_gradient
+    def _update_actor(
+        self,
+        batch: DataProto,
+        detail_timing_raw: Optional[dict[str, float]] = None,
+    ) -> DataProto:
+        """Run one actor update and optionally time its major driver-side phases.
+
+        ``detail_timing_raw`` is optional for backwards compatibility with
+        callers that invoke this method directly.  The regular training loop
+        installs a :class:`DetailTimeRecorder` on the trainer for the current
+        step; supplying a dictionary is useful for lightweight integrations
+        and tests.
+        """
+
+        if detail_timing_raw is not None:
+            self._detail_time_recorder = DetailTimeRecorder(
+                # Passing an explicit dictionary is itself an opt-in for
+                # programmatic callers; the regular loop relies on the config
+                # switch and does not pass this argument.
+                enabled=True,
+                timings=detail_timing_raw,
             )
-        ppo_mini_batch_size = self.config.actor_rollout_ref.actor.ppo_mini_batch_size
-        ppo_mini_batch_size = ppo_mini_batch_size * self.config.actor_rollout_ref.rollout.n
-        ppo_epochs = self.config.actor_rollout_ref.actor.ppo_epochs
-        seed = self.config.actor_rollout_ref.actor.data_loader_seed
-        shuffle = self.config.actor_rollout_ref.actor.shuffle
-        tu.assign_non_tensor(
-            batch_td,
-            calculate_entropy=calculate_entropy,
-            distillation_use_topk=distillation_use_topk,
-            distillation_only=distillation_only,
-            global_batch_size=ppo_mini_batch_size,
-            mini_batch_size=ppo_mini_batch_size,
-            epochs=ppo_epochs,
-            seed=seed,
-            dataloader_kwargs={"shuffle": shuffle},
-            compute_loss=True,
-        )
-        actor_output = self.actor_rollout_wg.update_actor(batch_td)
-        actor_output = tu.get(actor_output, "metrics")
-        actor_output = rename_dict(actor_output, "actor/")
-        # modify key name
-        actor_output["perf/mfu/actor"] = actor_output.pop("actor/mfu")
-        actor_output = DataProto.from_single_dict(data={}, meta_info={"metrics": actor_output})
+        detail = self._get_detail_time_recorder()
+
+        # Metadata is consumed by the actor worker while constructing the
+        # training batch.  Keep this separate from tensor conversion so a
+        # scheduling/configuration bottleneck is visible in W&B.
+        with detail.timer("update_actor/set_metadata", color="red"):
+            rollout_config = self.config.actor_rollout_ref.rollout
+            batch.meta_info["multi_turn"] = rollout_config.multi_turn.enable
+            # TODO: Make "temperature" single source of truth from generation.
+            batch.meta_info["temperature"] = rollout_config.temperature
+
+        # DataProto -> TensorDict and removal of padding are distinct CPU
+        # operations and can dominate short actor updates.
+        with detail.timer("update_actor/batch_to_tensordict", color="red"):
+            batch_td = batch.to_tensordict()
+        with detail.timer("update_actor/left_right_2_no_padding", color="red"):
+            batch_td = left_right_2_no_padding(batch_td)
+
+        # Resolve PPO/distillation options and attach them to the TensorDict.
+        # This includes the dataloader setup inputs used by all supported actor
+        # backends, but not the remote worker call itself.
+        with detail.timer("update_actor/configure", color="red"):
+            calculate_entropy = self.config.actor_rollout_ref.actor.calculate_entropy or (
+                self.config.actor_rollout_ref.actor.entropy_coeff != 0.0
+            )
+            distillation_use_topk = (
+                self.distillation_config.distillation_loss.loss_settings.use_topk
+                if is_distillation_enabled(self.config.get("distillation"))
+                else False
+            )
+            distillation_only = False  # distillation_only flag means we can skip policy loss and reduce mem footprint
+            if is_distillation_enabled(self.config.get("distillation")):
+                distillation_loss_cfg = self.distillation_config.distillation_loss
+                distillation_only = (
+                    distillation_use_topk
+                    and not distillation_loss_cfg.use_task_rewards
+                    and not distillation_loss_cfg.use_policy_gradient
+                )
+            ppo_mini_batch_size = self.config.actor_rollout_ref.actor.ppo_mini_batch_size
+            ppo_mini_batch_size = ppo_mini_batch_size * self.config.actor_rollout_ref.rollout.n
+            ppo_epochs = self.config.actor_rollout_ref.actor.ppo_epochs
+            seed = self.config.actor_rollout_ref.actor.data_loader_seed
+            shuffle = self.config.actor_rollout_ref.actor.shuffle
+            tu.assign_non_tensor(
+                batch_td,
+                calculate_entropy=calculate_entropy,
+                distillation_use_topk=distillation_use_topk,
+                distillation_only=distillation_only,
+                global_batch_size=ppo_mini_batch_size,
+                mini_batch_size=ppo_mini_batch_size,
+                epochs=ppo_epochs,
+                seed=seed,
+                dataloader_kwargs={"shuffle": shuffle},
+                compute_loss=True,
+            )
+
+        # This wall-clock interval includes the distributed PPO epochs,
+        # forward/backward passes, gradient synchronization, clipping and
+        # optimizer steps performed by the actor worker.
+        with detail.timer("update_actor/worker_update_actor", color="red"):
+            actor_output = self.actor_rollout_wg.update_actor(batch_td)
+
+        # Gather/reduce the worker metrics and rebuild the DataProto returned
+        # to the outer training loop.
+        with detail.timer("update_actor/collect_metrics", color="red"):
+            actor_output = tu.get(actor_output, "metrics")
+            actor_output = rename_dict(actor_output, "actor/")
+            # modify key name
+            actor_output["perf/mfu/actor"] = actor_output.pop("actor/mfu")
+            actor_output = DataProto.from_single_dict(data={}, meta_info={"metrics": actor_output})
 
         return actor_output
 
@@ -1398,6 +2780,21 @@ class RayPPOTrainer:
             config=OmegaConf.to_container(self.config, resolve=True),
         )
 
+        def finish_logger() -> None:
+            """Flush tracking backends before the Ray task process exits.
+
+            Ray may tear down the task worker immediately after ``fit`` returns,
+            which can otherwise terminate the W&B service before its final
+            asynchronous history record (including ``time_detail/*``) is
+            written.  ``Tracking.finish`` is idempotent, so the destructor can
+            still safely run afterwards.
+            """
+
+            try:
+                logger.finish()
+            except Exception:  # pragma: no cover - backend-specific shutdown
+                logging.getLogger(__name__).exception("Failed to flush tracking backends during PPO shutdown")
+
         self.global_steps = 0
 
         # load checkpoint and update weights before doing anything
@@ -1417,6 +2814,7 @@ class RayPPOTrainer:
             logger.log(data=val_metrics, step=self.global_steps)
             if self.config.trainer.get("val_only", False):
                 self._shutdown_dump_executor()
+                finish_logger()
                 return
 
         # add tqdm
@@ -1443,6 +2841,7 @@ class RayPPOTrainer:
                     self.actor_rollout_wg.async_calls_finalize_fn_exec(blocking=False)
                 metrics = {}
                 timing_raw = {}
+                self._begin_detail_timing()
 
                 with marked_timer("start_profile", timing_raw):
                     self._start_profiling(
@@ -1483,15 +2882,35 @@ class RayPPOTrainer:
                 with marked_timer("step", timing_raw):
                     # generate a batch
                     with marked_timer("gen", timing_raw, color="red"):
-                        if curr_step_profile:
-                            self.llm_server_manager.start_profile()
-                        combined_gen_output = self.async_rollout_manager.generate_sequences(combined_gen_batch)
-                        self.checkpoint_manager.sleep_replicas()
-                        if curr_step_profile:
-                            self.llm_server_manager.stop_profile()
+                        # Keep the four operations separate: ``gen`` remains
+                        # the end-to-end timer, while these opt-in timers show
+                        # where its wall time is spent.
+                        detail = self._get_detail_time_recorder()
+                        with detail.timer("gen/start_profile", color="red"):
+                            if curr_step_profile:
+                                self.llm_server_manager.start_profile()
+                        with detail.timer("gen/generate_sequences", color="red"):
+                            combined_gen_output = self.async_rollout_manager.generate_sequences(combined_gen_batch)
+                        with detail.timer("gen/sleep_replicas", color="red"):
+                            self.checkpoint_manager.sleep_replicas()
+                        with detail.timer("gen/stop_profile", color="red"):
+                            if curr_step_profile:
+                                self.llm_server_manager.stop_profile()
 
-                        timing_raw.update(combined_gen_output.meta_info["timing"])
-                        combined_gen_output.meta_info.pop("timing", None)
+                        # Agent loops provide additional queue, generation,
+                        # tool-call and reward timings in ``meta_info``.  Keep
+                        # the legacy keys untouched, but expose those values in
+                        # the dedicated namespace when requested.
+                        with detail.timer("gen/collect_rollout_timing", color="red"):
+                            generation_timing = combined_gen_output.meta_info.get("timing", {}) or {}
+                            if hasattr(generation_timing, "items"):
+                                detail.record_rollout_timing(generation_timing)
+                                # Preserve the upstream mixed fields for the
+                                # legacy ``timing_s/*`` contract only.  The
+                                # strict ``time_detail/*`` namespace comes
+                                # exclusively from ``record_rollout_timing``.
+                                timing_raw.update(generation_timing)
+                            combined_gen_output.meta_info.pop("timing", None)
 
                     gen_batch_output = combined_gen_output.slice(0, num_sampled_prompts)
                     if "__do_sample__" in gen_batch_output.non_tensor_batch:
@@ -1514,6 +2933,34 @@ class RayPPOTrainer:
                     # repeat to align with repeated responses in rollout
                     batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
                     batch = batch.union(gen_batch_output)
+
+                    mupo_config = self.config.algorithm.get("mupo", None)
+                    mgpo_enabled = bool(
+                        mupo_config
+                        and mupo_config.get("enabled", False)
+                        and mupo_config.get("objective", "anchor_only") == "mgpo"
+                    )
+                    if mgpo_enabled:
+                        if self.config.algorithm.adv_estimator != "mupo_grpo":
+                            raise ValueError("MGPO requires algorithm.adv_estimator=mupo_grpo")
+                        if self.config.actor_rollout_ref.actor.policy_loss.get("loss_mode") != "mgpo":
+                            raise ValueError("MGPO requires actor_rollout_ref.actor.policy_loss.loss_mode=mgpo")
+                        if rollout_n != 8:
+                            raise ValueError("MGPO requires actor_rollout_ref.rollout.n=8")
+                        batch = self._evolve_mgpo_batch(batch, mupo_config, metrics)
+
+                    # Non-MGPO MuPO performs reward-guided evolution on decoded
+                    # prompt-aligned C5P paths.  Raw tokenizer-id mutation is
+                    # intentionally forbidden: it can corrupt reasoning text,
+                    # tags, or residue scaffolding instead of structure tokens.
+                    if not mgpo_enabled and mupo_config and mupo_config.get("enabled", False) and mupo_config.get(
+                        "response_mutation_enabled", True
+                    ):
+                        if self.config.actor_rollout_ref.actor.policy_loss.get("loss_mode") != "mupo_sft":
+                            raise ValueError("non-MGPO MuPO requires policy_loss.loss_mode=mupo_sft")
+                        if rollout_n != 8:
+                            raise ValueError("non-MGPO MuPO requires actor_rollout_ref.rollout.n=8")
+                        batch = self._evolve_mupo_sft_batch(batch, mupo_config, metrics)
 
                     if "response_mask" not in batch.batch.keys():
                         batch.batch["response_mask"] = compute_response_mask(batch)
@@ -1541,6 +2988,20 @@ class RayPPOTrainer:
 
                         # extract reward_tensor and reward_extra_infos_dict for training
                         reward_tensor, reward_extra_infos_dict = extract_reward(batch)
+                        # Reward functions may return auditable component values
+                        # (e.g. token_acc, lddt_ca, tm_align and their weights).
+                        # Keep their per-sample arrays in the batch for rollout
+                        # dumps and also expose means in the step metrics/W&B;
+                        # otherwise only the combined scalar reward is visible.
+                        for reward_key, reward_values in reward_extra_infos_dict.items():
+                            try:
+                                numeric_values = np.asarray(reward_values, dtype=np.float32)
+                                if numeric_values.size:
+                                    metrics[f"reward/{reward_key}"] = float(numeric_values.mean())
+                            except (TypeError, ValueError):
+                                # Non-numeric metadata remains available in the
+                                # rollout JSONL but is not a scalar W&B metric.
+                                continue
 
                     # Operating Mode Selection:
                     # - Bypass mode: Sets old_log_probs = rollout_log_probs (2 policies: π_rollout, π_θ)
@@ -1690,8 +3151,9 @@ class RayPPOTrainer:
                         with marked_timer("update_weights", timing_raw, color="red"):
                             self.checkpoint_manager.update_weights(self.global_steps)
 
-                        actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
-                        metrics.update(actor_output_metrics)
+                        with self._get_detail_time_recorder().timer("update_actor/reduce_metrics", color="red"):
+                            actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
+                            metrics.update(actor_output_metrics)
 
                     # Log rollout generations if enabled
                     rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)
@@ -1732,6 +3194,11 @@ class RayPPOTrainer:
                         "training/epoch": epoch,
                     }
                 )
+                # Detailed timings are emitted only when trainer.detail_time
+                # (or its documented CLI alias) is enabled.  They are kept out
+                # of timing_raw so existing timing_s/* and throughput metrics
+                # retain their original meaning.
+                metrics.update(self._detail_time_metrics())
                 # collect metrics
                 metrics.update(compute_data_metrics(batch=batch, use_critic=self.use_critic))
                 # GDPO per-component reward metrics
@@ -1775,6 +3242,7 @@ class RayPPOTrainer:
                     self._shutdown_dump_executor()
                     pprint(f"Final validation metrics: {last_val_metrics}")
                     progress_bar.close()
+                    finish_logger()
                     return
 
                 # this is experimental and may be changed/removed in the future
@@ -1785,3 +3253,4 @@ class RayPPOTrainer:
 
         # Ensure dump executor is shut down when training loop ends without reaching is_last_step
         self._shutdown_dump_executor()
+        finish_logger()

@@ -100,6 +100,9 @@ class PolicyLossConfig(BaseConfig):
     kl_cov_ratio: float = 0.0002
     ppo_kl_coef: float = 0.1
     dro_beta: Optional[float] = None
+    mupo_mutant_loss_weight: float = 0.003
+    # Numerical ceiling for MuPO anchor log importance ratios.
+    mupo_ratio_log_cap: float = 4.0
     rollout_correction: RolloutCorrectionConfig = field(default_factory=RolloutCorrectionConfig)
 
 
