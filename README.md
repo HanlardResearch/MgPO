@@ -146,6 +146,9 @@ Megatron-Bridge wheel；这些路径由 launcher 的环境变量传入，不随�
 
 ### 1. 直接使用多节点 Megatron launcher（推荐入口）
 
+具体查看:MgPO/examples/grpo_trainer/mgpo/运行指令.md
+
+
 `run_mgpo_megatron_c5p-align.sh` 已经固定 MgPO 所需不变量：
 
 ```text
