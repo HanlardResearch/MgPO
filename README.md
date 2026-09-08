@@ -249,7 +249,7 @@ proposal 数量。开始大规模运行前，建议先用单 prompt、1-2 steps 
 ## 论文与引用
 
 本实现对应论文草稿：**MGPO: Mutant Group Policy Optimization for
-Structure-Diverse Protein Reinforcement Learning**（ICLR 2027 under review）。
+Structure-Diverse Protein Reinforcement Learning**
 论文中的公式、算法 1/2、表 1/2 和后端消融是本 README 的技术依据；正式发表
 版本和作者信息以论文页面为准。
 
@@ -257,7 +257,6 @@ Structure-Diverse Protein Reinforcement Learning**（ICLR 2027 under review）�
 @misc{mgpo2026,
   title  = {MGPO: Mutant Group Policy Optimization for Structure-Diverse Protein Reinforcement Learning},
   year   = {2026},
-  note   = {Under review at ICLR 2027}
 }
 ```
 
