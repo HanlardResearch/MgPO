@@ -235,6 +235,128 @@ child-parent reward delta、LFQ 距离、bit entropy，以及 expensive/cheap
 proposal 数量。开始大规模运行前，建议先用单 prompt、1-2 steps 检查这些指标
 和 56 次结构 reward 评价是否出现。
 
+## 变异阶段的 GPU 空转、功率与吞吐量
+
+### 为什么变异时 GPU 会空转
+
+当前实现把 `_evolve_mgpo_batch` 同步地插在 rollout 和 actor update 之间。一个
+训练 step 的时序大致是：
+
+```text
+rollout GPU -> anchor canonicalize
+            -> 7 × (CPU proposal/mutation -> structural reward)
+            -> CPU grouping/representative selection
+            -> actor/ref GPU forward + backward
+```
+
+因此变异阶段看到部分或全部训练 GPU 利用率很低是预期现象，不一定是 CUDA
+故障：
+
+1. Batch-Cluster QD 的候选生成、C5 canonicalization、去重、LFQ 距离和 survivor
+   selection 主要在 driver/CPU 上运行；当前 7 代是串行推进的，下一代必须等待
+   上一代 reward 返回。
+2. 每代 8 个突变体会被合并后送入 `_score_mgpo_batch`，但结构 reward 同时包含
+   DPLM-2 解码和 TMalign。TMalign/文件与进程调度可能是 CPU 或 I/O 瓶颈，不能
+   假设整个 reward 时间都在 GPU 上执行。
+3. colocated `RewardLoopWorker` 默认不向 Ray 声明 GPU 资源；代码通过
+   `VERL_DISTRIBUTE_CUSTOM_REWARD_GPUS=1` 将 CUDA reward worker 轮询绑定到本地
+   GPU。每个 worker 内的结构 scorer 有线程锁，以避免 decoder 非线程安全，这会
+   保护正确性但限制单 worker 并发。
+4. `_evolve_mgpo_batch` 的等待时间不属于 `timing_s/gen`；它被包含在
+   `timing_s/step` 中，同时单独记录 MGPO phase metrics。因此只看 rollout 或
+   actor 的 GPU 利用率会低估变异造成的 step 延迟。
+
+### 先定位瓶颈，再调参
+
+每个 step 应同时查看以下指标：
+
+| 指标/文件 | 含义 |
+| --- | --- |
+| `mgpo/mutation_build_seconds` | CPU proposal、解析、去重和变异构造时间 |
+| `mgpo/evolution_reward_seconds` | anchor 重评分 + 7 代结构 reward 时间 |
+| `timing_s/step` | 完整 step 墙钟时间，包含变异阶段 |
+| `timing_s/gen`、`timing_s/update_actor` | rollout 与 actor 更新时间，用于和变异耗时比较 |
+| `gpu_metrics-*.csv` | 每 15 秒采集的功耗、GPU 利用率、显存和时钟 |
+
+一个简单的判断方法是：若 `mutation_build_seconds` 占主导，增加 GPU 数量不会
+解决问题；若 `evolution_reward_seconds` 占主导，则应优先优化 reward worker、
+批处理和 TMalign；若两者都不大但 GPU 仍低利用率，应检查 Ray/NCCL 同步、数据
+传输和 actor batch 的动态 token 上限。15 秒采样可能漏掉短 kernel，结论应和
+phase timer 结合。
+
+```bash
+# 观察 MGPO 代际进度和 phase 计时
+grep -E '\[MGPO\]|mutation_build_seconds|evolution_reward_seconds|timing_s/' \
+  "$OUTPUT_DIR"/train.log
+
+# 观察逐卡功率/利用率（launcher 会持续写入该文件）
+tail -f "$OUTPUT_DIR"/gpu_metrics-*.csv
+```
+
+### 当前版本可直接尝试的优化
+
+按风险从低到高，建议使用短 smoke 对比 `step time`、有效结构 reward/s 和功率：
+
+1. **跨 prompt 批处理。** 在显存允许时增大 `TRAIN_BATCH_SIZE`，让同一代的多个
+   prompt 一起进入 `_score_mgpo_batch`；这通常比把单个 prompt 的 8 个样本拆得
+   更细更容易填满 decoder。代价是 actor 的 32-row/prompt batch 和 reward 峰值
+   显存同步增长。
+2. **增加并均衡 reward workers。** `REWARD_WORKERS` 从每个可见 GPU 一个 worker
+   开始试；`VERL_DISTRIBUTE_CUSTOM_REWARD_GPUS=1` 会将自定义 CUDA reward 轮询
+   到各卡。worker 太少会让单卡成为热点，太多则会复制 decoder、耗尽显存并增加
+   CPU 调度开销。不要盲目把 worker 数设为 GPU 数的数倍。
+3. **调节结构评分的 CPU 并发。** `DPLM2_TMALIGN_WORKERS` 和 `RAY_NUM_CPUS`
+   应匹配实际 CPU 配额；TMalign 进程过多会争抢 CPU、I/O，反而拉长 reward
+   phase。`DPLM2_DECODE_CACHE_SIZE` 可减少重复目标/结构解码，但必须监控 host
+   memory 和 CUDA memory。
+4. **提高单次 rollout 的有效工作量。** `VLLM_ASYNC_SCHEDULING=true`、
+   `ROLLOUT_MAX_NUM_BATCHED_TOKENS`、`ROLLOUT_MAX_NUM_SEQS` 和
+   `ROLLOUT_GPU_MEMORY_UTILIZATION` 主要改善 rollout，不会消除同步变异空档；
+   调高前要确认 KV cache、wake-up 和显存稳定性。
+5. **让 actor update 更饱满。** `MICRO_BATCH`、
+   `PPO_MAX_TOKEN_LEN_PER_GPU` 和 `LOG_PROB_MAX_TOKEN_LEN_PER_GPU` 只影响
+   actor/ref forward；若 `timing_s/update_actor` 中 GPU 利用率长期偏低，可在不
+   OOM 的前提下提高 token cap 或 micro-batch。它们不能替代 reward 阶段优化。
+
+### 功率与吞吐量的优化目标
+
+变异等待时功率下降本身不是问题；真正应该优化的是单位有效工作量的成本。建议
+同时报告：
+
+```text
+structures_per_second = evaluated_mutants / evolution_reward_wall_time
+prompts_per_second    = prompts_per_step / timing_s/step
+tokens_per_second     = valid_training_tokens / timing_s/step
+energy_per_structure  ≈ average_power_w * evolution_reward_wall_time / evaluated_mutants
+```
+
+其中 `evaluated_mutants` 在默认配置下为每 prompt 56。对比实验应固定 prompt
+数、7×8 结构评价预算和 reward 权重；否则提高吞吐量可能只是减少了搜索预算。
+功率可以从 `gpu_metrics-*.csv` 的 `power_draw_w` 聚合，利用率从
+`gpu_util_pct` 聚合，显存峰值则用于解释 OOM 或 worker 数上限。除非明确了解
+集群策略，不建议直接修改 `nvidia-smi -pl`；功率上限变化可能影响时钟、稳定性
+和其他任务配额。
+
+### 中长期架构优化空间（当前未默认启用）
+
+- **异步/双缓冲 evolution。** 在 actor 更新第 `t` 步时，CPU/Ray worker 预先构造
+  第 `t+1` 步的 proposal，并把结构 reward 请求批量化；需要记录 policy/version
+  和 anchor 快照，明确允许多大的 stale search，不能简单把同步循环改成后台线程。
+- **独立 search/reward GPU 池。** 将 DPLM-2 decoder/TMalign worker 放到专用资源
+  池，使训练 GPU 不必等待 CPU 评分；需要额外 GPU、跨节点传输和 Ray placement
+  设计，适合 reward 时间已经明显支配 step 的场景。
+- **代际级批量评分与多流解码。** 当前每代只评价 8 个候选，并按 generation
+  等待 survivor selection。可以在保持 56 个样本和唯一性约束的前提下合并更多
+  prompt 的评分请求，或为每个进程使用独立 decoder 实例；只有确认 decoder
+  线程安全和显存余量后才应移除现有 scorer lock。
+- **降低无效候选比例。** 通过更好的 token-space proposal、canonicalization
+  缓存和 deterministic refill，减少 16 次重试与无效结构评分；必须保持 reward-
+  blind proposal 和固定 56 个有效突变体的 MGPO 合约。
+
+优化是否成功最终看 `timing_s/step`、有效结构 reward/s、GPU 平均功率和
+`mupo/mutation_failed_prompt_fraction` 的联合变化，而不是只追求某一张 GPU 的
+瞬时利用率。
+
 ## 设计边界与解读方式
 
 - MgPO 的突变体来自进化搜索，不存在可直接记录的 `mu(y|x)`；距离 proxy 不是
