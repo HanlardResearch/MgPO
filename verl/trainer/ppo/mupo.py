@@ -871,15 +871,31 @@ def mapx_cell(path: Sequence[int], initial_best: Sequence[int], initial_density:
     return distance_bin, density_bin
 
 
-def _population_guided_mutation(path: Sequence[int], population: Sequence[Sequence[int]],
-                                rng: random.Random, extra_flips: int = 0) -> List[int]:
-    """Mutate an arbitrary path at a population-disagreement location."""
-    child = list(path)
-    if not child or any(len(member) != len(child) for member in population):
-        raise ValueError('population-guided mutation requires nonempty equal-length paths')
+# The disagreement profile depends only on the population, which is fixed while BatchCluster-QD
+# draws a whole `candidate_pool_size` pool (and up to 16 re-seeded pools) from it.  Recomputing the
+# L position weights and L x 13 bit entropies for every child repeated identical work ~64 times per
+# pool; profiling put 76% of MGPO `mutation_build` time here, almost all of it interpreter overhead
+# (tens of millions of generator steps) rather than arithmetic.  The cached profile is built by the
+# very same expressions and the RNG is consumed in the same order, so the candidate stream is
+# bit-identical - `tests/trainer/ppo/test_mgpo_mutation_search.py` compares it with the uncached
+# implementation.  Only the population currently being mutated can be hit, hence the small bound.
+_POPULATION_PROFILE_CACHE: dict = {}
+_POPULATION_PROFILE_CACHE_LIMIT = 8
+
+
+def _population_disagreement_profile(
+        population: Sequence[Sequence[int]]) -> tuple[Tuple[float, ...], Tuple[Tuple[float, ...], ...]]:
+    """Per-position disagreement weights and per-bit entropies for a fixed population.
+
+    Tuples, because the result is shared between callers through the cache.
+    """
+    key = tuple(map(tuple, population))
+    cached = _POPULATION_PROFILE_CACHE.get(key)
+    if cached is not None:
+        return cached
     position_weights = []
     bit_weights = []
-    for position in range(len(child)):
+    for position in range(len(population[0])):
         values = [member[position] for member in population]
         mode_count = max(values.count(value) for value in set(values))
         position_weights.append(1.0 - mode_count / len(values) + 1e-3)
@@ -889,7 +905,22 @@ def _population_guided_mutation(path: Sequence[int], population: Sequence[Sequen
             entropy = 0.0 if probability in (0.0, 1.0) else (
                 -probability * math.log(probability) - (1.0 - probability) * math.log(1.0 - probability))
             weights.append(entropy + 1e-3)
-        bit_weights.append(weights)
+        bit_weights.append(tuple(weights))
+    profile = (tuple(position_weights), tuple(bit_weights))
+    if len(_POPULATION_PROFILE_CACHE) >= _POPULATION_PROFILE_CACHE_LIMIT:
+        _POPULATION_PROFILE_CACHE.clear()
+    _POPULATION_PROFILE_CACHE[key] = profile
+    return profile
+
+
+def _population_guided_mutation(path: Sequence[int], population: Sequence[Sequence[int]],
+                                rng: random.Random, extra_flips: int = 0) -> List[int]:
+    """Mutate an arbitrary path at a population-disagreement location."""
+    child = list(path)
+    # An empty population used to fail inside max(); fail with the same ValueError type up front.
+    if not child or not population or any(len(member) != len(child) for member in population):
+        raise ValueError('population-guided mutation requires nonempty equal-length paths')
+    position_weights, bit_weights = _population_disagreement_profile(population)
     position = _weighted_choice_index(rng, position_weights)
     bit = _weighted_choice_index(rng, bit_weights[position])
     child[position] ^= 1 << bit
