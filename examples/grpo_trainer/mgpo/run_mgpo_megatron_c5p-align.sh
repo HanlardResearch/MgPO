@@ -513,7 +513,7 @@ PY
         algorithm.adv_estimator=mupo_grpo algorithm.use_kl_in_reward=false algorithm.mupo.enabled="${MUPO_ENABLED}" \
         algorithm.mupo.objective="${MUPO_OBJECTIVE}" algorithm.mupo.strategy="${MUPO_STRATEGY}" \
         algorithm.mupo.anchor_only="${MUPO_ANCHOR_ONLY}" algorithm.mupo.mgpo_use_pseudo_importance="${MGPO_USE_PSEUDO_IMPORTANCE}" \
-        algorithm.mupo.mgpo_generations="${MGPO_GENERATIONS}" algorithm.mupo.mgpo_mutants_per_generation="${MGPO_MUTANTS_PER_GENERATION}" +algorithm.mupo.mgpo_mutation_workers="${MGPO_MUTATION_WORKERS}" \
+        algorithm.mupo.mgpo_generations="${MGPO_GENERATIONS}" algorithm.mupo.mgpo_mutants_per_generation="${MGPO_MUTANTS_PER_GENERATION}" algorithm.mupo.mgpo_mutation_workers="${MGPO_MUTATION_WORKERS}" \
         actor_rollout_ref.actor.policy_loss.loss_mode="${POLICY_LOSS_MODE}" \
         actor_rollout_ref.actor.policy_loss.mupo_mutant_loss_weight="${MGPO_MUTANT_LOSS_WEIGHT}" \
         actor_rollout_ref.actor.policy_loss.mupo_ratio_log_cap="${MGPO_RATIO_LOG_CAP}" \

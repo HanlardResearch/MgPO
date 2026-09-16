@@ -1,18 +1,25 @@
 """Equivalence tests for the MGPO mutation-build speedups.
 
-The population disagreement profile is cached instead of recomputed for every child; this must
-leave training numerically untouched.
+Both speedups must leave training numerically untouched:
+
+* the population disagreement profile is cached instead of recomputed for every child, and
+* the per-prompt mutant search can run in worker processes.
 
 `_weighted_choice_index` compares a running float sum against ``rng.random() * total``, so a
 one-ULP change in any weight could silently fork the candidate stream.  Every comparison below is
 therefore exact equality against a verbatim copy of the pre-optimisation code.
 """
 
+import hashlib
 import math
 import random
 
+import numpy as np
 import pytest
+import torch
+from omegaconf import OmegaConf
 
+from verl import DataProto
 from verl.trainer.ppo import mupo
 from verl.trainer.ppo.mupo import (
     _N_LFQ_BITS,
@@ -20,6 +27,7 @@ from verl.trainer.ppo.mupo import (
     _weighted_choice_index,
     build_batch_cluster_mutant_completions,
     final_dplm2_path,
+    search_novel_batch_cluster_mutants,
 )
 
 AMINO_ACIDS = "ACDEFGHIKLMNPQRSTVWY"
@@ -181,3 +189,140 @@ def test_cached_mutation_matches_reference_for_every_strategy_that_uses_it(monke
     cached = build()
     monkeypatch.setattr(mupo, "_population_guided_mutation", _reference_population_guided_mutation)
     assert cached == build()
+
+
+# --------------------------------------------------------------------------- per-prompt search
+def test_search_matches_the_original_inline_trainer_loop():
+    assert _replay(search_novel_batch_cluster_mutants) == _replay(_reference_inline_search)
+
+
+def test_search_skips_seen_paths_and_reports_exhaustion_like_the_inline_loop():
+    sequence, population = _prompt(5, length=32)
+    kwargs = _search_kwargs(5, 1, population, set(), sequence)
+    first_attempt = [tuple(final_dplm2_path(c.completion)) for c in _reference_inline_search(**kwargs, max_attempts=1)]
+    blocked = dict(kwargs, seen_paths=set(first_attempt[:5]))
+
+    assert search_novel_batch_cluster_mutants(**blocked) == _reference_inline_search(**blocked)
+    exhausted = search_novel_batch_cluster_mutants(**blocked, max_attempts=1)
+    assert exhausted == _reference_inline_search(**blocked, max_attempts=1)
+    assert len(exhausted) == 3
+
+
+# --------------------------------------------------------------------------- trainer
+def _bare_trainer():
+    from verl.trainer.ppo.ray_trainer import RayPPOTrainer
+
+    return object.__new__(RayPPOTrainer)
+
+
+def test_trainer_worker_processes_return_the_serial_candidates_in_prompt_order():
+    searches = []
+    for prompt_index in range(6):
+        sequence, population = _prompt(prompt_index, length=40)
+        seen = {tuple(final_dplm2_path(completion)) for completion in population}
+        searches.append(_search_kwargs(prompt_index, 1, population, seen, sequence))
+
+    trainer = _bare_trainer()
+    try:
+        serial = trainer._search_mgpo_mutants(searches, workers=0)
+        pooled = trainer._search_mgpo_mutants(searches, workers=3)
+        pooled_again = trainer._search_mgpo_mutants(searches, workers=3)
+    finally:
+        trainer._shutdown_mgpo_mutation_executor()
+    assert [len(found) for found in serial] == [8] * 6
+    assert pooled == serial
+    assert pooled_again == serial
+
+
+class _CharTokenizer:
+    pad_token_id = 0
+
+    def encode(self, text, add_special_tokens=False):
+        return [ord(character) for character in text]
+
+    def decode(self, token_ids, skip_special_tokens=False):
+        return "".join(chr(token) for token in token_ids if token)
+
+
+def _anchor_batch(prompts=3, length=24, response_length=1024, prompt_length=4):
+    rows = []
+    for prompt_index in range(prompts):
+        sequence, anchors = _prompt(prompt_index, length)
+        rows.extend((f"uid-{prompt_index}", sequence, anchor) for anchor in anchors)
+    count = len(rows)
+    responses = torch.zeros(count, response_length, dtype=torch.long)
+    attention_mask = torch.zeros(count, prompt_length + response_length, dtype=torch.long)
+    attention_mask[:, :prompt_length] = 1
+    for row, (_, _, completion) in enumerate(rows):
+        encoded = _CharTokenizer().encode(completion)
+        responses[row, : len(encoded)] = torch.tensor(encoded)
+        attention_mask[row, prompt_length : prompt_length + len(encoded)] = 1
+    prompts_tensor = torch.full((count, prompt_length), 7, dtype=torch.long)
+    extra_info = np.empty(count, dtype=object)
+    extra_info[:] = [{"seq": sequence} for _, sequence, _ in rows]
+    return DataProto.from_dict(
+        tensors={
+            "prompts": prompts_tensor,
+            "responses": responses,
+            "input_ids": torch.cat([prompts_tensor, responses], dim=1),
+            "attention_mask": attention_mask,
+            "position_ids": torch.clamp(torch.cumsum(attention_mask, dim=1) - 1, min=0),
+        },
+        non_tensors={"uid": np.asarray([uid for uid, _, _ in rows], dtype=object), "extra_info": extra_info},
+    )
+
+
+def _fake_score(batch):
+    """Deterministic pseudo reward of the decoded completion, placed on the last response token."""
+    rm_scores = torch.zeros(batch.batch["responses"].shape, dtype=torch.float32)
+    for row in range(len(batch)):
+        length = int(batch.batch["attention_mask"][row, -rm_scores.shape[1]:].sum())
+        text = _CharTokenizer().decode(batch.batch["responses"][row, :length].tolist())
+        rm_scores[row, length - 1] = int(hashlib.sha256(text.encode()).hexdigest()[:6], 16) / float(1 << 24)
+    batch.batch["rm_scores"] = rm_scores
+    return batch
+
+
+def _evolve(workers):
+    trainer = _bare_trainer()
+    trainer.tokenizer = _CharTokenizer()
+    trainer.global_steps = 3
+    trainer.config = OmegaConf.create({
+        "trainer": {},
+        "algorithm": {"mupo": {"objective": "mgpo"}},
+        "actor_rollout_ref": {"actor": {"ppo_micro_batch_size_per_gpu": 1}},
+    })
+    trainer._score_mgpo_batch = _fake_score
+    mupo_config = {"seed": 0, "mgpo_generations": 7, "mgpo_mutants_per_generation": 8,
+                   "mgpo_candidate_pool_size": 64, "mgpo_mutation_workers": workers}
+    metrics = {}
+    try:
+        batch = trainer._evolve_mgpo_batch(_anchor_batch(), mupo_config, metrics)
+    finally:
+        trainer._shutdown_mgpo_mutation_executor()
+    return batch, metrics
+
+
+def test_evolve_mgpo_batch_is_identical_with_worker_processes():
+    serial_batch, serial_metrics = _evolve(workers=0)
+    pooled_batch, pooled_metrics = _evolve(workers=2)
+
+    assert len(serial_batch) == 3 * 32
+    assert set(serial_batch.batch.keys()) == set(pooled_batch.batch.keys())
+    for key in serial_batch.batch.keys():
+        assert torch.equal(serial_batch.batch[key], pooled_batch.batch[key]), key
+    assert set(serial_batch.non_tensor_batch) == set(pooled_batch.non_tensor_batch)
+    for key, values in serial_batch.non_tensor_batch.items():
+        assert values.tolist() == pooled_batch.non_tensor_batch[key].tolist(), key
+
+    timing = {"mgpo/mutation_build_seconds", "mgpo/evolution_reward_seconds", "mgpo/mutation_workers"}
+    assert {k: v for k, v in serial_metrics.items() if k not in timing} == \
+        {k: v for k, v in pooled_metrics.items() if k not in timing}
+    assert serial_metrics["mupo/skipped_prompt_count"] == 0.0
+    assert pooled_metrics["mgpo/mutation_workers"] == 2.0
+
+
+def test_negative_mutation_workers_are_rejected():
+    trainer = _bare_trainer()
+    with pytest.raises(ValueError, match="mgpo_mutation_workers"):
+        trainer._evolve_mgpo_batch(_anchor_batch(prompts=1), {"mgpo_mutation_workers": -1}, {})

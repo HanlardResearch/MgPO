@@ -104,6 +104,7 @@ class MuPOConfig(BaseConfig):
     mgpo_median_pseudo_ratio: float = 0.5
     mgpo_use_pseudo_importance: bool = False
     mgpo_advantage_epsilon: float = 1e-4
+    mgpo_mutation_workers: int = 0
 
 
 @dataclass

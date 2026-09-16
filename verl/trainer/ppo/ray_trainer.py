@@ -21,12 +21,14 @@ This trainer supports model-agonistic model initialization with huggingface
 import json
 import logging
 import math
+import multiprocessing
 import os
 import time
 import uuid
 from collections import defaultdict
 from contextlib import contextmanager
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from pprint import pprint
 from typing import Any, Optional
 
@@ -51,6 +53,7 @@ from verl.trainer.ppo.mupo import (
     canonicalize_c5_completion,
     epsilon_lexicase_indices,
     final_dplm2_path,
+    MutantCompletion,
     mapx_cell,
     normalized_lfq_distance,
     path_novelty,
@@ -58,6 +61,7 @@ from verl.trainer.ppo.mupo import (
     select_batch_cluster_qd_population,
     select_mgpo_mutant_groups,
     select_qdpp_population,
+    search_novel_batch_cluster_mutants,
     select_sequential_qd_population,
 )
 from verl.trainer.ppo.core_algos import AdvantageEstimator, agg_loss
@@ -1468,6 +1472,52 @@ class RayPPOTrainer:
         )
         return final_batch
 
+    def _mgpo_mutation_executor(self, workers: int) -> Optional[ProcessPoolExecutor]:
+        """Persistent process pool for MGPO mutant search, or ``None`` to search in-process."""
+        if workers <= 1 or getattr(self, "_mgpo_mutation_pool_disabled", False):
+            return None
+        executor = getattr(self, "_mgpo_mutation_pool", None)
+        if executor is not None and getattr(self, "_mgpo_mutation_pool_workers", 0) == workers:
+            return executor
+        self._shutdown_mgpo_mutation_executor()
+        # The trainer runs inside a multithreaded Ray actor, where fork() can deadlock; spawn instead.
+        # Workers only import verl.trainer.ppo.mupo and never touch CUDA.
+        self._mgpo_mutation_pool = ProcessPoolExecutor(
+            max_workers=workers, mp_context=multiprocessing.get_context("spawn")
+        )
+        self._mgpo_mutation_pool_workers = workers
+        return self._mgpo_mutation_pool
+
+    def _shutdown_mgpo_mutation_executor(self) -> None:
+        executor = getattr(self, "_mgpo_mutation_pool", None)
+        self._mgpo_mutation_pool = None
+        self._mgpo_mutation_pool_workers = 0
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+    def _search_mgpo_mutants(self, searches: list[dict[str, Any]], workers: int) -> list[list[MutantCompletion]]:
+        """Run ``search_novel_batch_cluster_mutants`` once per prompt and return results in prompt order.
+
+        Each search is pure and carries its own seed, so worker processes return exactly the
+        candidates of the in-process loop.  Threads would not help: the search is GIL-bound Python.
+        """
+        executor = self._mgpo_mutation_executor(workers)
+        if executor is None:
+            return [search_novel_batch_cluster_mutants(**search) for search in searches]
+        try:
+            futures = [executor.submit(search_novel_batch_cluster_mutants, **search) for search in searches]
+            return [future.result() for future in futures]
+        except BrokenProcessPool as exc:
+            # A worker process died (for example OOM-killed).  The search is deterministic, so redoing
+            # it in-process yields identical candidates; stop using the pool for the rest of the run.
+            print(
+                f"[MGPO] mutation process pool broke ({exc!r}); searching in-process from now on",
+                flush=True,
+            )
+            self._shutdown_mgpo_mutation_executor()
+            self._mgpo_mutation_pool_disabled = True
+            return [search_novel_batch_cluster_mutants(**search) for search in searches]
+
     def _evolve_mgpo_batch(self, anchor_batch: DataProto, mupo_config, metrics: dict[str, Any]) -> DataProto:
         """Run the Swift MGPO 8-anchor, 7x8-evaluation, 56-to-24 pipeline."""
         mutation_build_seconds = 0.0
@@ -1476,6 +1526,9 @@ class RayPPOTrainer:
         mutants_per_generation = int(mupo_config.get("mgpo_mutants_per_generation", 8))
         if generations != 7 or mutants_per_generation != 8:
             raise ValueError("MGPO requires exactly 7 generations and 8 evaluated mutants per generation")
+        mutation_workers = int(mupo_config.get("mgpo_mutation_workers", 0))
+        if mutation_workers < 0:
+            raise ValueError(f"mgpo_mutation_workers must be >= 0, got {mutation_workers}")
         group_ids = list(anchor_batch.non_tensor_batch["uid"])
         grouped_rows: dict[Any, list[int]] = defaultdict(list)
         for row_index, group_id in enumerate(group_ids):
@@ -1610,32 +1663,22 @@ class RayPPOTrainer:
             mutation_started = time.perf_counter()
             pending = []
             failed_this_generation = set()
-            for group_number, (group_id, population) in enumerate(records_by_group.items()):
-                seen_paths = seen_paths_by_group[group_id]
-                candidates = []
-                candidate_paths = set()
-                seed = int(mupo_config.get("seed", 0) + self.global_steps * 1_000_003
-                           + group_number * 10_007 + generation)
-                for attempt in range(16):
-                    batch_candidates = build_batch_cluster_mutant_completions(
-                        [record["completion"] for record in population],
-                        max_mutants=mutants_per_generation,
-                        candidate_pool_size=int(mupo_config.get("mgpo_candidate_pool_size", 64)),
-                        require_novel=True,
-                        seed=seed + attempt * 104_729,
-                        mut_type="BatchCluster-QD",
-                        expected_sequence=expected_sequences[group_id],
-                    )
-                    for candidate in batch_candidates:
-                        path = tuple(final_dplm2_path(candidate.completion))
-                        if not path or path in seen_paths or path in candidate_paths:
-                            continue
-                        candidates.append(candidate)
-                        candidate_paths.add(path)
-                        if len(candidates) == mutants_per_generation:
-                            break
-                    if len(candidates) == mutants_per_generation:
-                        break
+            # Prompts are independent within a generation: search them all (optionally in worker
+            # processes), then consume the results in prompt order exactly as the serial loop did.
+            searches = [
+                {
+                    "population_completions": [record["completion"] for record in population],
+                    "seen_paths": seen_paths_by_group[group_id],
+                    "seed": int(mupo_config.get("seed", 0) + self.global_steps * 1_000_003
+                                + group_number * 10_007 + generation),
+                    "expected_sequence": expected_sequences[group_id],
+                    "max_mutants": mutants_per_generation,
+                    "candidate_pool_size": int(mupo_config.get("mgpo_candidate_pool_size", 64)),
+                }
+                for group_number, (group_id, population) in enumerate(records_by_group.items())
+            ]
+            searched = self._search_mgpo_mutants(searches, mutation_workers)
+            for (group_id, population), candidates in zip(records_by_group.items(), searched, strict=True):
                 if len(candidates) != mutants_per_generation:
                     reason = (
                         f"mutation_generation_failed_g{generation}_"
@@ -1907,6 +1950,7 @@ class RayPPOTrainer:
             "mgpo/pseudo_ratio_mean": float(np.mean(pseudo_ratios)) if pseudo_ratios else 0.0,
             "mgpo/group_weight_sum": float(np.mean(group_weight_sums)) if group_weight_sums else 0.0,
             "mgpo/mutation_build_seconds": mutation_build_seconds,
+            "mgpo/mutation_workers": float(mutation_workers),
             "mgpo/evolution_reward_seconds": evolution_reward_seconds,
             "mupo/mutant_fraction": float(effective_flags.mean()),
             "mupo/mutant_count": float(effective_flags.sum()),
@@ -3244,6 +3288,7 @@ class RayPPOTrainer:
                     if hasattr(self.actor_rollout_wg, "async_calls_finalize_fn_exec"):
                         self.actor_rollout_wg.async_calls_finalize_fn_exec(blocking=True)
                     self._shutdown_dump_executor()
+                    self._shutdown_mgpo_mutation_executor()
                     pprint(f"Final validation metrics: {last_val_metrics}")
                     progress_bar.close()
                     finish_logger()
@@ -3257,4 +3302,5 @@ class RayPPOTrainer:
 
         # Ensure dump executor is shut down when training loop ends without reaching is_last_step
         self._shutdown_dump_executor()
+        self._shutdown_mgpo_mutation_executor()
         finish_logger()

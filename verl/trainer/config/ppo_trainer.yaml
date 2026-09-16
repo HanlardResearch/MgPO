@@ -170,6 +170,10 @@ algorithm:
     # Numerical epsilon for full-pool mutant advantage scaling
     mgpo_advantage_epsilon: 0.0001
 
+    # Worker processes for the per-prompt MGPO mutant search; 0 or 1 searches in the trainer process.
+    # Results are identical for any value; the search is pure Python, so threads would not help.
+    mgpo_mutation_workers: 0
+
   # Group filtering configuration used by DAPO and entropy-based sampling
   filter_groups:
 

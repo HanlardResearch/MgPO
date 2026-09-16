@@ -16,7 +16,7 @@ import re
 import statistics
 import sys
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Container, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -1711,6 +1711,52 @@ def build_batch_cluster_mutant_completions(
             cluster_size=cluster_sizes[cluster],
         ))
     return results
+
+
+# MGPO re-seeds BatchCluster-QD with `seed + attempt * stride` until a prompt has enough new mutants.
+_MGPO_ATTEMPT_SEED_STRIDE = 104_729
+
+
+def search_novel_batch_cluster_mutants(
+    population_completions: Sequence[str],
+    seen_paths: Container[Tuple[int, ...]],
+    *,
+    seed: int,
+    expected_sequence: str,
+    max_mutants: int,
+    candidate_pool_size: int,
+    max_attempts: int = 16,
+) -> List[MutantCompletion]:
+    """Collect up to ``max_mutants`` BatchCluster-QD mutants whose final paths are new to one prompt.
+
+    Attempt ``a`` builds a pool with seed ``seed + a * 104_729``.  Candidates are taken in emission
+    order, skipping empty paths, paths in ``seen_paths`` and duplicates found earlier in this search.
+    A result shorter than ``max_mutants`` means all attempts were exhausted.
+
+    The function only reads its arguments and depends on nothing but them, so MGPO can run one call
+    per prompt in separate worker processes and still obtain exactly the in-process candidates.
+    """
+    candidates: List[MutantCompletion] = []
+    candidate_paths: set = set()
+    for attempt in range(max_attempts):
+        batch_candidates = build_batch_cluster_mutant_completions(
+            population_completions,
+            max_mutants=max_mutants,
+            candidate_pool_size=candidate_pool_size,
+            require_novel=True,
+            seed=seed + attempt * _MGPO_ATTEMPT_SEED_STRIDE,
+            mut_type='BatchCluster-QD',
+            expected_sequence=expected_sequence,
+        )
+        for candidate in batch_candidates:
+            path = tuple(final_dplm2_path(candidate.completion))
+            if not path or path in seen_paths or path in candidate_paths:
+                continue
+            candidates.append(candidate)
+            candidate_paths.add(path)
+            if len(candidates) == max_mutants:
+                return candidates
+    return candidates
 
 
 def _proposal_positions(length: int, child_index: int, strategy: str, rng: random.Random) -> list[int]:
