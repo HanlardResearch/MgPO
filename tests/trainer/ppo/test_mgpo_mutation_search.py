@@ -215,13 +215,17 @@ def _bare_trainer():
     return object.__new__(RayPPOTrainer)
 
 
-def test_trainer_worker_processes_return_the_serial_candidates_in_prompt_order():
+def _first_generation_searches(prompts, **overrides):
     searches = []
-    for prompt_index in range(6):
+    for prompt_index in range(prompts):
         sequence, population = _prompt(prompt_index, length=40)
         seen = {tuple(final_dplm2_path(completion)) for completion in population}
-        searches.append(_search_kwargs(prompt_index, 1, population, seen, sequence))
+        searches.append(dict(_search_kwargs(prompt_index, 1, population, seen, sequence), **overrides))
+    return searches
 
+
+def test_trainer_worker_processes_return_the_serial_candidates_in_prompt_order():
+    searches = _first_generation_searches(6)
     trainer = _bare_trainer()
     try:
         serial = trainer._search_mgpo_mutants(searches, workers=0)
@@ -232,6 +236,46 @@ def test_trainer_worker_processes_return_the_serial_candidates_in_prompt_order()
     assert [len(found) for found in serial] == [8] * 6
     assert pooled == serial
     assert pooled_again == serial
+
+
+def test_worker_processes_keep_prompt_pairing_when_some_prompts_run_out():
+    searches = _first_generation_searches(6, max_attempts=1)
+    for search in searches[1::2]:
+        # Block most of what the only attempt can produce, so these prompts come back short.
+        produced = _reference_inline_search(**search)
+        search["seen_paths"] = set(search["seen_paths"]) | {
+            tuple(final_dplm2_path(candidate.completion)) for candidate in produced[:5]
+        }
+
+    trainer = _bare_trainer()
+    try:
+        serial = trainer._search_mgpo_mutants(searches, workers=0)
+        pooled = trainer._search_mgpo_mutants(searches, workers=3)
+    finally:
+        trainer._shutdown_mgpo_mutation_executor()
+    assert [len(found) for found in serial] == [8, 3, 8, 3, 8, 3]
+    assert pooled == serial
+
+
+def test_dead_worker_process_falls_back_to_identical_in_process_results():
+    import os
+    import signal
+
+    searches = _first_generation_searches(4)
+    trainer = _bare_trainer()
+    try:
+        serial = trainer._search_mgpo_mutants(searches, workers=0)
+        assert trainer._search_mgpo_mutants(searches, workers=2) == serial   # starts the pool
+        for pid in list(trainer._mgpo_mutation_pool._processes):
+            os.kill(pid, signal.SIGKILL)
+
+        assert trainer._search_mgpo_mutants(searches, workers=2) == serial
+        assert trainer._mgpo_mutation_pool is None
+        assert trainer._mgpo_mutation_pool_disabled
+        assert trainer._mgpo_mutation_executor(2) is None                   # stays in-process
+        assert trainer._search_mgpo_mutants(searches, workers=2) == serial
+    finally:
+        trainer._shutdown_mgpo_mutation_executor()
 
 
 class _CharTokenizer:
