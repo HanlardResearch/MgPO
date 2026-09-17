@@ -1020,6 +1020,8 @@ class AgentLoopWorker:
                 result = await selected_reward_loop_worker_handle.compute_score.remote(data)
                 final_output.reward_score = result["reward_score"]
                 final_output.extra_fields["reward_extra_info"] = result["reward_extra_info"]
+                if result.get("token_level_scores") is not None:
+                    final_output.extra_fields["reward_token_scores"] = result["token_level_scores"]
             final_output.metrics.compute_score = timing["compute_score"]
 
     async def _compute_teacher_logprobs(
@@ -1089,6 +1091,18 @@ class AgentLoopWorker:
             response_length = attention_mask[:, prompt_length:].sum(dim=1) - 1
             rm_scores = torch.zeros_like(response_mask, dtype=torch.float32)
             rm_scores[torch.arange(response_mask.size(0)), response_length] = torch.tensor(scores, dtype=torch.float32)
+            token_vectors = [input.extra_fields.get("reward_token_scores") for input in inputs]
+            if any(vector is not None for vector in token_vectors):
+                for row_index, vector in enumerate(token_vectors):
+                    if vector is None:
+                        continue
+                    contribution = rm_scores.new_tensor(vector)
+                    limit = min(contribution.numel(), rm_scores.size(1))
+                    if limit == 0:
+                        continue
+                    rm_scores[row_index, :limit] += contribution[:limit]
+                    terminal = min(int(response_length[row_index].item()), rm_scores.size(1) - 1)
+                    rm_scores[row_index, terminal] -= contribution[:limit].sum()
             batch["rm_scores"] = rm_scores
 
         non_tensor_batch = {
@@ -1118,6 +1132,7 @@ class AgentLoopWorker:
             "min_global_steps",
             "max_global_steps",
             "extras",
+            "reward_token_scores",
         }
         all_keys = set(key for input_item in inputs for key in input_item.extra_fields) | default_extra_keys
         for key in all_keys:

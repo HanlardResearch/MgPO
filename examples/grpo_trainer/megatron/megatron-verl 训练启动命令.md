@@ -1,3 +1,169 @@
+```shell
+# 64 gpus / TOPR / plddt-token reward / shuffle / 稳定版
+SAVE_FREQ=20 \
+MAX_CKPT=5 \
+LR_MAX=1e-6 \
+KL_LOSS_COEF=0.01 \
+POLICY_LOSS_MODE=topr \
+OFFLOAD=false \
+USE_KL_LOSS=true \
+KL_LOSS_TYPE=low_var_kl \
+DPLM2_REWARD_WEIGHT_PLDDT=0.2 \
+TRAIN_DATASET=/mnt/shared-storage-gpfs2/ai4sreason2/zhanghan2/datasets/minx_lca06_hitv11topP20v1-sort-3ep-10bin.jsonl \
+DATA_SHUFFLE=false \
+TOTAL_EPOCHS=1 \
+VLLM_ENFORCE_EAGER=false \
+VLLM_ASYNC_SCHEDULING=false \
+MODEL_SIZE=27b \
+GPU_PER_NODE=8 \
+NNODES=8 \
+GEN_TP=1 \
+VLLM_ENFORCE_EAGER=false \
+CHECKPOINT_SAVE_CONTENTS="['hf_model']" \
+LR_WARMUP_STEPS=100 \
+TP=4 \
+PP=1 \
+FSDP_SIZE=2 \
+USE_MEGATRON_FSDP=false \
+ROLLOUT_MAX_NUM_SEQS=16 \
+ROLLOUT_MAX_NUM_BATCHED_TOKENS=16384 \
+ROLLOUT_GPU_MEMORY_UTILIZATION=0.4 \
+RAY_IFACE=bond0 \
+NCCL_SOCKET_IFNAME=bond0 \
+GLOO_SOCKET_IFNAME=bond0 \
+NCCL_IB_DISABLE=0 \
+TRAIN_BATCH_SIZE=512 \
+PPO_MINI_BATCH_SIZE=512 \
+VAL_BATCH_SIZE=64 \
+TEST_FREQ=40 \
+VAL_BEFORE_TRAIN=true \
+bash /mnt/shared-storage-user/ai4sreason/zhanghan2/verl-mupo/examples/grpo_trainer/megatron/run_megatron_c5p_rjob-ralunch_algin_vllm0181_offload.sh  --submit-rjob
+```
+
+
+
+```shell
+# 4 gpus debug
+ps -ef | grep verl | grep -v grep | awk '{print $2}' | xargs kill -9
+ps -ef | grep ray | grep -v grep | awk '{print $2}' | xargs kill -9
+ps -ef | grep VLLM | grep -v grep | awk '{print $2}' | xargs kill -9
+ps -ef | grep grpo | grep -v grep | awk '{print $2}' | xargs kill -9
+ps -ef | grep wandb | grep -v grep | awk '{print $2}' | xargs kill -9
+# 4 gpus debug for lddt token 
+USE_KL_LOSS=true \
+KL_LOSS_COEF=0.005 \
+KL_LOSS_TYPE=low_var_kl \
+ROLLOUT_N=2 \
+OFFLOAD=true \
+RAY_IFACE=eth0 \
+NCCL_SOCKET_IFNAME=eth0 \
+GLOO_SOCKET_IFNAME=eth0 \
+DPLM2_REWARD_WEIGHT_PLDDT=0.2 \
+TRAIN_DATASET=/mnt/shared-storage-gpfs2/ai4sreason2/zhanghan2/datasets/minx_lca06_hitv11topP20v1-sort-3ep-10bin.jsonl \
+DATA_SHUFFLE=false \
+TOTAL_EPOCHS=1 \
+MODEL_SIZE=27b \
+GPU_PER_NODE=4 \
+NNODES=1 \
+GEN_TP=1 \
+VLLM_ENFORCE_EAGER=false \
+CHECKPOINT_SAVE_CONTENTS="['hf_model']" \
+TP=4 \
+PP=1 \
+FSDP_SIZE=1 \
+USE_MEGATRON_FSDP=false \
+ROLLOUT_MAX_NUM_SEQS=1 \
+ROLLOUT_MAX_NUM_BATCHED_TOKENS=2048 \
+ROLLOUT_GPU_MEMORY_UTILIZATION=0.4 \
+NCCL_IB_DISABLE=1 \
+TRAIN_BATCH_SIZE=4 \
+PPO_MINI_BATCH_SIZE=1 \
+VAL_BATCH_SIZE=64 \
+TEST_FREQ=40 \
+SAVE_FREQ=-1 \
+VAL_BEFORE_TRAIN=false \
+bash /mnt/shared-storage-user/ai4sreason/zhanghan2/verl-mupo/examples/grpo_trainer/megatron/run_megatron_c5p_rjob-ralunch_algin_vllm0181_offload.sh --local
+```
+```shell
+# 64 gpus / TOPR / plddt-token reward / shuffle
+POLICY_LOSS_MODE=topr \
+OFFLOAD=false \
+USE_KL_LOSS=true \
+KL_LOSS_COEF=0.005 \
+KL_LOSS_TYPE=low_var_kl \
+DPLM2_REWARD_WEIGHT_PLDDT=0.2 \
+DATA_SHUFFLE=true \
+TOTAL_EPOCHS=1 \
+VLLM_ENFORCE_EAGER=false \
+VLLM_ASYNC_SCHEDULING=false \
+MODEL_SIZE=27b \
+GPU_PER_NODE=8 \
+NNODES=8 \
+GEN_TP=1 \
+VLLM_ENFORCE_EAGER=false \
+CHECKPOINT_SAVE_CONTENTS="['model','optimizer','extra','hf_model']" \
+LR_WARMUP_STEPS=50 \
+TP=4 \
+PP=1 \
+FSDP_SIZE=2 \
+USE_MEGATRON_FSDP=false \
+ROLLOUT_MAX_NUM_SEQS=16 \
+ROLLOUT_MAX_NUM_BATCHED_TOKENS=16384 \
+ROLLOUT_GPU_MEMORY_UTILIZATION=0.4 \
+RAY_IFACE=bond0 \
+NCCL_SOCKET_IFNAME=bond0 \
+GLOO_SOCKET_IFNAME=bond0 \
+NCCL_IB_DISABLE=0 \
+TRAIN_BATCH_SIZE=512 \
+PPO_MINI_BATCH_SIZE=512 \
+VAL_BATCH_SIZE=64 \
+TEST_FREQ=40 \
+SAVE_FREQ=10 \
+VAL_BEFORE_TRAIN=true \
+bash /mnt/shared-storage-user/ai4sreason/zhanghan2/verl-mupo/examples/grpo_trainer/megatron/run_megatron_c5p_rjob-ralunch_algin_vllm0181_offload.sh  --submit-rjob
+```
+
+
+```shell
+# 64 gpus TOPR 14 bins with plddt-token reward
+POLICY_LOSS_MODE=topr \
+OFFLOAD=false \
+USE_KL_LOSS=true \
+KL_LOSS_COEF=0.005 \
+KL_LOSS_TYPE=low_var_kl \
+DPLM2_REWARD_WEIGHT_PLDDT=0.2 \
+TRAIN_DATASET=/mnt/shared-storage-gpfs2/ai4sreason2/zhanghan2/datasets/minx_lca06_hitv11topP20v1-sort-3ep-14bin.jsonl \
+DATA_SHUFFLE=false \
+TOTAL_EPOCHS=1 \
+VLLM_ENFORCE_EAGER=false \
+VLLM_ASYNC_SCHEDULING=false \
+MODEL_SIZE=27b \
+GPU_PER_NODE=8 \
+NNODES=8 \
+GEN_TP=1 \
+VLLM_ENFORCE_EAGER=false \
+CHECKPOINT_SAVE_CONTENTS="['model','optimizer','extra','hf_model']" \
+LR_WARMUP_STEPS=50 \
+TP=4 \
+PP=1 \
+FSDP_SIZE=2 \
+USE_MEGATRON_FSDP=false \
+ROLLOUT_MAX_NUM_SEQS=16 \
+ROLLOUT_MAX_NUM_BATCHED_TOKENS=16384 \
+ROLLOUT_GPU_MEMORY_UTILIZATION=0.4 \
+RAY_IFACE=bond0 \
+NCCL_SOCKET_IFNAME=bond0 \
+GLOO_SOCKET_IFNAME=bond0 \
+NCCL_IB_DISABLE=0 \
+TRAIN_BATCH_SIZE=512 \
+PPO_MINI_BATCH_SIZE=512 \
+VAL_BATCH_SIZE=64 \
+TEST_FREQ=40 \
+SAVE_FREQ=10 \
+VAL_BEFORE_TRAIN=true \
+bash /mnt/shared-storage-user/ai4sreason/zhanghan2/verl-mupo/examples/grpo_trainer/megatron/run_megatron_c5p_rjob-ralunch_algin_vllm0181_offload.sh  --submit-rjob
+```
+
 
 
 ```shell
@@ -37,7 +203,10 @@ bash /mnt/shared-storage-user/ai4sreason/zhanghan2/verl-mupo/examples/grpo_train
 
 
 ```shell
-# 64 gpus TOPR 
+# 64 gpus TOPR 10 bins
+TRAIN_DATASET=/mnt/shared-storage-gpfs2/ai4sreason2/zhanghan2/datasets/minx_lca06_hitv11topP20v1-sort-3ep-10bin.jsonl \
+DATA_SHUFFLE=false \
+TOTAL_EPOCHS=1 \
 VLLM_ENFORCE_EAGER=false \
 POLICY_LOSS_MODE=topr \
 VLLM_ASYNC_SCHEDULING=false \
@@ -64,7 +233,6 @@ PPO_MINI_BATCH_SIZE=512 \
 VAL_BATCH_SIZE=64 \
 TEST_FREQ=40 \
 SAVE_FREQ=10 \
-TOTAL_EPOCHS=3 \
 VAL_BEFORE_TRAIN=false \
 bash /mnt/shared-storage-user/ai4sreason/zhanghan2/verl-mupo/examples/grpo_trainer/megatron/run_megatron_c5p_rjob-ralunch_algin_vllm0181.sh --submit-rjob
 ```
@@ -135,34 +303,7 @@ TOTAL_EPOCHS=3 \
 VAL_BEFORE_TRAIN=false \
 bash /mnt/shared-storage-user/ai4sreason/zhanghan2/verl-mupo/examples/grpo_trainer/megatron/run_megatron_c5p_rjob-ralunch_algin.sh --submit-rjob
 ```
-```shell
-# 8 gpus
-MODEL_SIZE=27b \
-GPU_PER_NODE=8 \
-NNODES=1 \
-GEN_TP=1 \
-VLLM_ENFORCE_EAGER=false \
-CHECKPOINT_SAVE_CONTENTS="['hf_model']" \
-TP=4 \
-PP=1 \
-FSDP_SIZE=2 \
-USE_MEGATRON_FSDP=false \
-ROLLOUT_MAX_NUM_SEQS=16 \
-ROLLOUT_MAX_NUM_BATCHED_TOKENS=16384 \
-ROLLOUT_GPU_MEMORY_UTILIZATION=0.4 \
-RAY_IFACE=bond0 \
-NCCL_SOCKET_IFNAME=bond0 \
-GLOO_SOCKET_IFNAME=bond0 \
-NCCL_IB_DISABLE=0 \
-TRAIN_BATCH_SIZE=32 \
-PPO_MINI_BATCH_SIZE=32 \
-VAL_BATCH_SIZE=64 \
-TEST_FREQ=40 \
-SAVE_FREQ=40 \
-TOTAL_EPOCHS=3 \
-VAL_BEFORE_TRAIN=false \
-bash /mnt/shared-storage-user/ai4sreason/zhanghan2/verl-mupo/examples/grpo_trainer/megatron/run_megatron_c5p_rjob-ralunch_algin.sh --local
-```
+
 
 ```shell
 # 8 gpus rjob

@@ -78,6 +78,7 @@ from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path
 from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.dataset.rl_dataset import collate_fn
 from verl.utils.debug import marked_timer
+from verl.utils.rollout_text import clean_persisted_rollout_text
 from verl.utils.debug.metrics import calculate_debug_metrics
 from verl.utils.import_utils import load_extern_type
 from verl.utils.metric import reduce_metrics
@@ -1138,6 +1139,9 @@ class PPOTrainer(ABC):
         filename = os.path.join(dump_path, f"{global_steps}.jsonl")
 
         n = len(inputs)
+        # Keep registered C5/C5P grammar tokens in persisted text while
+        # removing the repeated tokenizer EOS padding emitted by vLLM.
+        outputs = [clean_persisted_rollout_text(output) for output in outputs]
         base_data = {
             "input": inputs,
             "output": outputs,

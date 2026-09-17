@@ -17,7 +17,7 @@ import inspect
 
 from verl import DataProto
 from verl.experimental.reward_loop.reward_manager import register
-from verl.experimental.reward_loop.reward_manager.base import RewardManagerBase
+from verl.experimental.reward_loop.reward_manager.base import RewardManagerBase, align_ordered_token_rewards
 from verl.utils.reward_score import default_compute_score
 
 
@@ -92,10 +92,13 @@ class NaiveRewardManager(RewardManagerBase):
             )
 
         reward_extra_info = {}
+        token_level_scores = None
 
         score: float
         if isinstance(result, dict):
             score = result["score"]
+            ordered_token_rewards = result.pop("plddt_token_rewards", None)
+            token_level_scores = align_ordered_token_rewards(self.tokenizer, valid_response_ids, ordered_token_rewards)
             for key, value in result.items():
                 reward_extra_info[key] = value
         else:
@@ -104,7 +107,10 @@ class NaiveRewardManager(RewardManagerBase):
 
         reward = score
 
-        return {"reward_score": reward, "reward_extra_info": reward_extra_info}
+        output = {"reward_score": reward, "reward_extra_info": reward_extra_info}
+        if token_level_scores is not None:
+            output["token_level_scores"] = token_level_scores
+        return output
 
     async def run_batch(self, data: DataProto) -> list[dict]:
         """Score a chunk with an optional vectorized custom reward function."""
@@ -140,6 +146,12 @@ class NaiveRewardManager(RewardManagerBase):
             extra_infos.append(extra_info)
 
         response_strs = await asyncio.gather(*decode_tasks)
+        valid_response_ids_list = []
+        for i in range(len(data)):
+            response_ids = data[i].batch["responses"]
+            response_length = response_ids.shape[-1]
+            valid_response_length = int(data[i].batch["attention_mask"][-response_length:].sum().item())
+            valid_response_ids_list.append(response_ids[:valid_response_length])
         kwargs = {
             "data_source": data_sources,
             "solution_str": response_strs,
@@ -154,12 +166,19 @@ class NaiveRewardManager(RewardManagerBase):
         if len(results) != len(data):
             raise ValueError(f"batched reward returned {len(results)} results for {len(data)} samples")
         outputs = []
-        for result in results:
+        for result, response_ids in zip(results, valid_response_ids_list):
+            token_level_scores = None
             if isinstance(result, dict):
                 score = result["score"]
-                reward_extra_info = dict(result)
+                result = dict(result)
+                ordered_token_rewards = result.pop("plddt_token_rewards", None)
+                token_level_scores = align_ordered_token_rewards(self.tokenizer, response_ids, ordered_token_rewards)
+                reward_extra_info = result
             else:
                 score = result
                 reward_extra_info = {"acc": score}
-            outputs.append({"reward_score": score, "reward_extra_info": reward_extra_info})
+            output = {"reward_score": score, "reward_extra_info": reward_extra_info}
+            if token_level_scores is not None:
+                output["token_level_scores"] = token_level_scores
+            outputs.append(output)
         return outputs

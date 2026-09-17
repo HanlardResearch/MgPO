@@ -14,6 +14,7 @@
 
 import logging
 import os
+import re
 from abc import ABC, abstractmethod
 from typing import Any, Callable
 
@@ -29,6 +30,32 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
 RawRewardFn = Callable[..., Any] | None
+
+_PLDDT_TAG_RE = re.compile(r"<plddt_(?:0|[1-9][0-9]?|100)>")
+
+
+def align_ordered_token_rewards(tokenizer: Any, response_ids: Any, rewards: Any) -> list[float] | None:
+    """Map ordered pLDDT rewards onto response-token positions."""
+    if rewards is None:
+        return None
+    values = [float(value) for value in rewards]
+    ids = response_ids.tolist() if hasattr(response_ids, "tolist") else list(response_ids)
+    try:
+        pieces = tokenizer.convert_ids_to_tokens(ids, skip_special_tokens=False)
+    except TypeError:
+        pieces = tokenizer.convert_ids_to_tokens(ids)
+    if not isinstance(pieces, list):
+        pieces = [pieces]
+    positions = []
+    for index, piece in enumerate(pieces):
+        if len(_PLDDT_TAG_RE.findall(str(piece))) == 1:
+            positions.append(index)
+    if len(positions) != len(values):
+        return None
+    aligned = [0.0] * len(ids)
+    for index, value in zip(positions, values):
+        aligned[index] = value
+    return aligned
 
 
 class RewardManagerBase(ABC):

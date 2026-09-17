@@ -70,6 +70,7 @@ from verl.trainer.ppo.metric_utils import (
 )
 from verl.trainer.ppo.padding_utils import build_padding_position_ids
 from verl.trainer.ppo.reward import extract_reward
+from verl.utils.rollout_text import clean_persisted_rollout_text
 # Detailed phase timing was an optional throughput-tuning aid.  Keep the
 # trainer call sites backward-compatible without making this module depend on
 # the removed ``time_detail`` helper or emitting ``time_detail/*`` metrics.
@@ -563,6 +564,9 @@ class RayPPOTrainer:
         filename = os.path.join(dump_path, f"{global_steps}.jsonl")
 
         n = len(inputs)
+        # Keep registered C5/C5P grammar tokens in persisted text while
+        # removing the repeated tokenizer EOS padding emitted by vLLM.
+        outputs = [clean_persisted_rollout_text(output) for output in outputs]
         base_data = {
             "input": inputs,
             "output": outputs,

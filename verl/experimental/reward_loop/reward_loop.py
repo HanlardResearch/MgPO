@@ -426,6 +426,22 @@ class RewardLoopManager:
         # compute rm score
         scores = [item["reward_score"] for item in outputs_flat]
         rm_scores = self.reward_manager_cls.assemble_rm_scores(data, scores)
+        token_vectors = [item.get("token_level_scores") for item in outputs_flat]
+        if any(vector is not None for vector in token_vectors):
+            prompt_length = data.batch["prompts"].size(1)
+            for row_index, vector in enumerate(token_vectors):
+                if vector is None:
+                    continue
+                vector_tensor = rm_scores.new_tensor(vector)
+                limit = min(vector_tensor.numel(), rm_scores.size(1))
+                if limit == 0:
+                    continue
+                contribution = vector_tensor[:limit]
+                rm_scores[row_index, :limit] += contribution
+                valid_response_length = int(data.batch["attention_mask"][row_index, prompt_length:].sum().item())
+                if valid_response_length > 0:
+                    terminal = min(valid_response_length - 1, rm_scores.size(1) - 1)
+                    rm_scores[row_index, terminal] -= contribution.sum()
         batch = TensorDict({"rm_scores": rm_scores}, batch_size=len(data))
 
         reward_extra_infos = [output.get("reward_extra_info", {}) for output in outputs_flat]

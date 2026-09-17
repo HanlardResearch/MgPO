@@ -40,6 +40,7 @@ TRAIN_DATASET="${TRAIN_DATASET:-/mnt/shared-storage-gpfs2/ai4sreason2/zhanghan2/
 VAL_DATASET="${VAL_DATASET:-${ROOT}/data/val.jsonl}"
 REWARD_FILE="${REWARD_FILE:-${ROOT}/examples/mupo/dplm2_reward_c5p.py}"
 DPLM2_REWARD_PLUGIN_DIR="${DPLM2_REWARD_PLUGIN_DIR:-/mnt/shared-storage-user/ai4sreason/zhanghan2/test_esm/dplm/rest}"
+DPLM2_REWARD_WEIGHT_PLDDT="${DPLM2_REWARD_WEIGHT_PLDDT:-0.0}"
 TOKPRO_ROOT="${TOKPRO_ROOT:-/mnt/shared-storage-user/ai4sreason/wangaoran/Tok-PRO}"
 DPLM_ROOT="${DPLM_ROOT:-${TOKPRO_ROOT}/external/dplm}"
 STRUCT_TOKENIZER="${STRUCT_TOKENIZER:-/mnt/shared-storage-user/ai4sreason/wangaoran/airkingbd_struct_tokenizer_local_path_20260510}"
@@ -77,6 +78,7 @@ MAX_CKPT="${MAX_CKPT:-1}"
 CUDA_DEVICE_LIST="${CUDA_DEVICE_LIST:-}"
 PRIORITY="${RJOB_PRIORITY:-5}"
 TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-16}"
+DATA_SHUFFLE="${DATA_SHUFFLE:-true}"
 VAL_BATCH_SIZE="${VAL_BATCH_SIZE:-16}"
 VAL_MAX_SAMPLES="${VAL_MAX_SAMPLES:--1}"
 MAX_RESPONSE_LENGTH="${MAX_RESPONSE_LENGTH:-6784}"
@@ -224,7 +226,8 @@ if [[ "${MODE}" == "--local" ]]; then
   export VERL_DISTRIBUTE_CUSTOM_REWARD_GPUS VERL_CUSTOM_REWARD_TORCH_THREADS
   export MEGATRON_BRIDGE_WHEEL MODEL_OPT_WHEEL PULP_WHEEL
   export TOKPRO_ROOT DPLM_ROOT DPLM2_REWARD_PLUGIN_DIR STRUCT_TOKENIZER TMALIGN_BIN
-  export TRAIN_BATCH_SIZE VAL_BATCH_SIZE VAL_MAX_SAMPLES TOTAL_TRAINING_STEPS MAX_RESPONSE_LENGTH FSDP_SIZE TP PP GEN_TP GPU_PER_NODE NNODES REPLICAS REWARD_WORKERS USE_MEGATRON_FSDP RAY_PORT RAY_TEMP_DIR RAY_NUM_CPUS RJOB_HOST_NETWORK TRAINER_USE_V1 TRAINER_MODE POLICY_LOSS_MODE CHECKPOINT_SAVE_CONTENTS
+  export DPLM2_REWARD_WEIGHT_PLDDT
+  export TRAIN_BATCH_SIZE DATA_SHUFFLE VAL_BATCH_SIZE VAL_MAX_SAMPLES TOTAL_TRAINING_STEPS MAX_RESPONSE_LENGTH FSDP_SIZE TP PP GEN_TP GPU_PER_NODE NNODES REPLICAS REWARD_WORKERS USE_MEGATRON_FSDP RAY_PORT RAY_TEMP_DIR RAY_NUM_CPUS RJOB_HOST_NETWORK TRAINER_USE_V1 TRAINER_MODE POLICY_LOSS_MODE CHECKPOINT_SAVE_CONTENTS
   export ROLLOUT_N MICRO_BATCH PPO_MINI_BATCH_SIZE BALANCE_BATCH PPO_MAX_TOKEN_LEN_PER_GPU LOG_PROB_MAX_TOKEN_LEN_PER_GPU
   export ROLLOUT_TEMPERATURE ROLLOUT_TOP_P ROLLOUT_GPU_MEMORY_UTILIZATION ROLLOUT_MAX_NUM_BATCHED_TOKENS ROLLOUT_MAX_NUM_SEQS ROLLOUT_MAX_MODEL_LEN
   export VLLM_ASYNC_SCHEDULING VLLM_ENFORCE_EAGER VLLM_FREE_CACHE_ENGINE VLLM_ENABLE_PREFIX_CACHING VLLM_GDN_PREFILL_BACKEND VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS VLLM_ENGINE_ITERATION_TIMEOUT_S HYDRA_FULL_ERROR VAL_BEFORE_TRAIN VAL_NUM_GENERATIONS VAL_DO_SAMPLE TOTAL_EPOCHS LR_WARMUP_STEPS TEST_FREQ SAVE_FREQ MAX_CKPT LR_MAX
@@ -280,11 +283,12 @@ rjob submit --name="${JOB_NAME}" --gpu="${GPU_PER_NODE}" -P "${REPLICAS}" --cpu=
   -e CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" -e RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES="${RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES}" \
   -e DPLM2_REWARD_PLUGIN_DIR="${DPLM2_REWARD_PLUGIN_DIR}" -e STRUCT_TOKENIZER="${STRUCT_TOKENIZER}" -e TMALIGN_BIN="${TMALIGN_BIN}" \
   -e DPLM2_DECODE_ONLY_STUB_ESM="${DPLM2_DECODE_ONLY_STUB_ESM:-1}" -e DPLM2_REWARD_EAGER_INIT="${DPLM2_REWARD_EAGER_INIT:-1}" -e REF_MODE="${REF_MODE:-gt_decode}" \
+  -e DPLM2_REWARD_WEIGHT_PLDDT="${DPLM2_REWARD_WEIGHT_PLDDT}" \
   -e DPLM2_DECODE_CACHE_SIZE="${DPLM2_DECODE_CACHE_SIZE:-32}" -e DPLM2_TMALIGN_WORKERS="${DPLM2_TMALIGN_WORKERS:-8}" \
   -e VERL_DISTRIBUTE_CUSTOM_REWARD_GPUS="${VERL_DISTRIBUTE_CUSTOM_REWARD_GPUS}" \
   -e VERL_CUSTOM_REWARD_TORCH_THREADS="${VERL_CUSTOM_REWARD_TORCH_THREADS}" \
   -e WANDB_MODE=offline -e WANDB_ENTITY=hanlard2022 -e WANDB_PROJECT=verl-mupo -e WANDB_DIR="${OUTPUT_DIR}/wandb" \
-  -e TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE}" -e VAL_BATCH_SIZE="${VAL_BATCH_SIZE}" -e VAL_MAX_SAMPLES="${VAL_MAX_SAMPLES}" -e TOTAL_TRAINING_STEPS="${TOTAL_TRAINING_STEPS}" -e MAX_RESPONSE_LENGTH="${MAX_RESPONSE_LENGTH}" \
+  -e TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE}" -e DATA_SHUFFLE="${DATA_SHUFFLE}" -e VAL_BATCH_SIZE="${VAL_BATCH_SIZE}" -e VAL_MAX_SAMPLES="${VAL_MAX_SAMPLES}" -e TOTAL_TRAINING_STEPS="${TOTAL_TRAINING_STEPS}" -e MAX_RESPONSE_LENGTH="${MAX_RESPONSE_LENGTH}" \
   -e FSDP_SIZE="${FSDP_SIZE}" -e TP="${TP}" -e PP="${PP}" -e GEN_TP="${GEN_TP:-${TP}}" -e GPU_PER_NODE="${GPU_PER_NODE}" -e NNODES="${NNODES}" -e REPLICAS="${REPLICAS}" -e REWARD_WORKERS="${REWARD_WORKERS}" -e USE_MEGATRON_FSDP="${USE_MEGATRON_FSDP:-}" -e TRAINER_USE_V1="${TRAINER_USE_V1}" -e TRAINER_MODE="${TRAINER_MODE}" -e CHECKPOINT_SAVE_CONTENTS="${CHECKPOINT_SAVE_CONTENTS}" \
   -e POLICY_LOSS_MODE="${POLICY_LOSS_MODE}" \
   -e RAY_PORT="${RAY_PORT}" -e RAY_TEMP_DIR="${RAY_TEMP_DIR}" -e RAY_NUM_CPUS="${RAY_NUM_CPUS}" \
@@ -306,7 +310,7 @@ rjob submit --name="${JOB_NAME}" --gpu="${GPU_PER_NODE}" -P "${REPLICAS}" --cpu=
   -e MAX_CKPT="${MAX_CKPT}" \
   -e LR_MAX="${LR_MAX}" \
   -- bash -e -c '
-    sleep 300
+    # sleep 300
     set -euo pipefail
     export PYTHONPATH="${PYTHONPATH}"
     export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-expandable_segments:True}"
@@ -314,6 +318,7 @@ rjob submit --name="${JOB_NAME}" --gpu="${GPU_PER_NODE}" -P "${REPLICAS}" --cpu=
     export RAY_IFACE
     export TOKPRO_ROOT DPLM_ROOT DPLM2_REWARD_PLUGIN_DIR STRUCT_TOKENIZER TMALIGN_BIN
     export DPLM2_DECODE_ONLY_STUB_ESM DPLM2_REWARD_EAGER_INIT REF_MODE
+    export DPLM2_REWARD_WEIGHT_PLDDT
     export VERL_DISTRIBUTE_CUSTOM_REWARD_GPUS VERL_CUSTOM_REWARD_TORCH_THREADS
     # Propagate the vLLM V1 RPC deadline to every Ray/vLLM worker process.
     export VLLM_GDN_PREFILL_BACKEND VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS VLLM_ENGINE_ITERATION_TIMEOUT_S HYDRA_FULL_ERROR
@@ -463,8 +468,19 @@ PY
       echo "no global IPv4 address found (requested RAY_IFACE=${REQUESTED_RAY_IFACE:-auto})" >&2
       exit 2
     }
-    # A blank NCCL/Gloo override follows the selected Ray interface.  An
-    # explicit caller value remains untouched for fabrics that need it.
+    # A blank NCCL/Gloo override follows the selected Ray interface.  If a
+    # caller supplied an interface that is absent in this pod (for example
+    # bond0 on a normal single-worker eth0 pod), fall back to the interface
+    # that was actually selected above; otherwise Gloo can fail during
+    # process-group initialization with "Unable to find address".
+    if [[ -n "${NCCL_SOCKET_IFNAME:-}" && -z "$(get_global_ipv4 "${NCCL_SOCKET_IFNAME}")" ]]; then
+      echo "network: requested NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME} is unavailable; using ${RAY_IFACE}"
+      NCCL_SOCKET_IFNAME="${RAY_IFACE}"
+    fi
+    if [[ -n "${GLOO_SOCKET_IFNAME:-}" && -z "$(get_global_ipv4 "${GLOO_SOCKET_IFNAME}")" ]]; then
+      echo "network: requested GLOO_SOCKET_IFNAME=${GLOO_SOCKET_IFNAME} is unavailable; using ${RAY_IFACE}"
+      GLOO_SOCKET_IFNAME="${RAY_IFACE}"
+    fi
     NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-${RAY_IFACE}}"
     GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-${RAY_IFACE}}"
     export RAY_IFACE NCCL_SOCKET_IFNAME GLOO_SOCKET_IFNAME
@@ -540,7 +556,7 @@ PY
         algorithm.adv_estimator=grpo algorithm.use_kl_in_reward=false algorithm.mupo.enabled=false \
         actor_rollout_ref.actor.policy_loss.loss_mode="${POLICY_LOSS_MODE}" \
         data.train_files="${OUTPUT_DIR}/data/train.jsonl" data.val_files="${OUTPUT_DIR}/data/val.jsonl" \
-        data.train_batch_size="${TRAIN_BATCH_SIZE}" data.val_batch_size="${VAL_BATCH_SIZE}" data.dataloader_num_workers=0 \
+        data.train_batch_size="${TRAIN_BATCH_SIZE}" data.shuffle="${DATA_SHUFFLE}" data.val_batch_size="${VAL_BATCH_SIZE}" data.dataloader_num_workers=0 \
         data.train_max_samples=-1 data.val_max_samples="${VAL_MAX_SAMPLES}" data.validation_shuffle=false data.max_prompt_length=1408 data.max_response_length="${MAX_RESPONSE_LENGTH}" \
         data.filter_overlong_prompts=true data.truncation=error +data.apply_chat_template_kwargs.enable_thinking=false \
         actor_rollout_ref.model.path="${MODEL_PATH}" actor_rollout_ref.model.use_remove_padding=false \

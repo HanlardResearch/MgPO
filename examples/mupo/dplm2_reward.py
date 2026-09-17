@@ -217,9 +217,47 @@ class _StructuralScorers:
         # reward metrics instead of claiming structural scores are valid.
         return lddt, tm_align, float(structural_ok)
 
+    def local_lddt_batch(
+        self, completions: Sequence[str], targets: Sequence[str], extras: Sequence[dict[str, Any]]
+    ) -> list[list[float] | None]:
+        """Return per-residue local lDDT-CA arrays when supported."""
+        if not self.available or self.lddt is None:
+            return [None] * len(completions)
+        local_fn = getattr(self.lddt, "local_lddt_ca_batch", None)
+        if local_fn is None:
+            return [None] * len(completions)
+        kwargs = {
+            "seq": [str(extra.get("seq", "")) for extra in extras],
+            "sample_id": [extra.get("sample_id") or extra.get("uid") for extra in extras],
+            "solution": list(targets),
+            "messages": [[] for _ in completions],
+            "meta": [extra.get("meta", {}) for extra in extras],
+        }
+        with self._score_lock:
+            try:
+                return local_fn(list(completions), **kwargs)
+            except Exception as exc:
+                print(f"[dplm2_reward] local lddt failure: {type(exc).__name__}: {exc}", file=sys.stderr)
+                if _env_enabled("DPLM2_FAIL_ON_STRUCTURAL_ERROR", True):
+                    raise RuntimeError("DPLM2 local lddt_ca scoring failed") from exc
+                return [None] * len(completions)
+
 
 _STRUCTURAL = None
 _STRUCTURAL_INIT_LOCK = threading.Lock()
+
+
+def compute_local_lddt_ca_batch(solution_str, ground_truth, extra_info=None):
+    """Public extension point returning one local-lDDT array per sample."""
+    global _STRUCTURAL
+    if _STRUCTURAL is None:
+        with _STRUCTURAL_INIT_LOCK:
+            if _STRUCTURAL is None:
+                _STRUCTURAL = _StructuralScorers()
+    completions = [_text(value) for value in solution_str]
+    targets = [_text(value) for value in ground_truth]
+    extras = [dict(value or {}) for value in (extra_info or [{} for _ in completions])]
+    return _STRUCTURAL.local_lddt_batch(completions, targets, extras)
 
 
 def compute_score_batch(data_source, solution_str, ground_truth, extra_info=None):
