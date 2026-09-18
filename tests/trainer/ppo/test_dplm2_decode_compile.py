@@ -1,7 +1,9 @@
 """DPLM2_DECODE_COMPILE wiring in examples/mupo/dplm2_reward.py (no GPU, torch.compile stubbed)."""
+import importlib
 import importlib.util
+import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -13,9 +15,12 @@ REWARD_PATH = Path(__file__).resolve().parents[3] / "examples" / "mupo" / "dplm2
 
 @pytest.fixture(scope="module")
 def reward_module():
-    spec = importlib.util.spec_from_file_location("dplm2_reward_under_test", REWARD_PATH)
+    # verl loads the reward file by path under a name it never registers in sys.modules; mimic that, because
+    # dynamo imports the defining module of any function it traces (see _make_uncached_rotary_forward)
+    spec = importlib.util.spec_from_file_location("custom_module_under_test", REWARD_PATH)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    assert "custom_module_under_test" not in sys.modules
     return module
 
 
@@ -98,6 +103,10 @@ def compile_calls(monkeypatch):
     return calls
 
 
+def is_uncached(cls):
+    return getattr(cls.forward, "_verl_uncached_rotary", False)
+
+
 def test_disabled_by_default_leaves_plugin_untouched(reward_module, compile_calls, monkeypatch):
     monkeypatch.delenv("DPLM2_DECODE_COMPILE", raising=False)
     plugin, _ = fake_plugin()
@@ -106,7 +115,7 @@ def test_disabled_by_default_leaves_plugin_untouched(reward_module, compile_call
     assert plugin._shared_decoder is original
     decoder = plugin._shared_decoder("tok")
     assert decoder.tok.detokenize.__func__ is FakeStructTokenizer.detokenize
-    assert CachedRotary.forward is not reward_module._uncached_rotary_forward
+    assert not is_uncached(CachedRotary)
     assert compile_calls == []
 
 
@@ -131,7 +140,7 @@ def test_enabled_compiles_each_decoder_once_without_global_dynamo_switches(rewar
     again = plugin._shared_decoder("tok")
     assert first is again is decoders["tok"]
     assert compile_calls == [{"dynamic": True}]
-    assert CachedRotary.forward is reward_module._uncached_rotary_forward
+    assert is_uncached(CachedRotary)
     out = first.tok.detokenize(torch.ones(1, 5), res_mask=torch.ones(1, 5))
     assert torch.equal(out["atom37_positions"], torch.ones(1, 5))
 
@@ -153,13 +162,40 @@ def test_wrapping_twice_does_not_stack(reward_module, compile_calls, monkeypatch
     assert len(compile_calls) == 1
 
 
+def test_patched_forward_lives_in_an_importable_module(reward_module, monkeypatch):
+    """The production failure: dynamo could not import the by-path reward module of the traced function."""
+    monkeypatch.setattr(CachedRotary, "forward", CachedRotary.forward)
+    reward_module._uncache_rotary_embeddings(torch.nn.Sequential(CachedRotary(8)))
+    forward = CachedRotary.forward
+    assert forward.__globals__ is vars(sys.modules[CachedRotary.__module__])
+    assert forward.__module__ == CachedRotary.__module__ != reward_module.__name__
+    assert importlib.import_module(forward.__module__) is sys.modules[CachedRotary.__module__]
+
+
+def test_rotary_module_without_helpers_is_rejected(reward_module):
+    class Bare(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("inv_freq", torch.ones(4))
+            self._seq_len_cached = None
+
+    stub = ModuleType("rotary_stub_without_helpers")
+    Bare.__module__ = stub.__name__
+    sys.modules[stub.__name__] = stub
+    try:
+        with pytest.raises(RuntimeError, match="lacks"):
+            reward_module._uncache_rotary_embeddings(torch.nn.Sequential(Bare()))
+    finally:
+        del sys.modules[stub.__name__]
+
+
 def test_uncached_rotary_matches_cached_forward_bit_for_bit(reward_module, monkeypatch):
     monkeypatch.setattr(CachedRotary, "forward", CachedRotary.forward)
     torch.manual_seed(0)
     cached = CachedRotary(16)
     uncached = CachedRotary(16)
     assert reward_module._uncache_rotary_embeddings(torch.nn.Sequential(uncached)) == [
-        f"{__name__}.CachedRotary"
+        f"{CachedRotary.__module__}.CachedRotary"
     ]
     # the swap is per class, so `cached` now has the new forward too; build the reference from the
     # original cached table method instead

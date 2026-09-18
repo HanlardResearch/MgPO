@@ -14,6 +14,7 @@ import re
 import sys
 import threading
 import traceback
+import types
 from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -126,23 +127,40 @@ def _env_enabled(name: str, default: bool = False) -> bool:
     return value.strip().lower() not in {"0", "false", "no", "off", ""}
 
 
-def _uncached_rotary_forward(self, q, k):
-    """esm RotaryEmbedding.forward without its length-keyed cos/sin cache (same ops, same values).
+def _uncached_rotary_forward_template(self, q, k):
+    """Body of esm RotaryEmbedding.forward without its length-keyed cos/sin cache (same ops, same values).
 
     The cache is guarded on the Python int ``_seq_len_cached``; under torch.compile that guard fails on every
     new chain length and recompiles.  Recomputing the tables keeps module ints constant, so dynamo needs no
     global switch such as ``allow_unspec_int_on_nn_module`` (which also turns openfold IPA's ``c_hidden`` into
     a SymInt and breaks ``torch.split`` inside the Ray reward worker).
-    """
-    import torch
 
-    helpers = inspect.getmodule(type(self))
-    positions = torch.arange(k.shape[-2], device=k.device).type_as(self.inv_freq)
-    freqs = torch.einsum("i,j->ij", positions, self.inv_freq)
-    emb = torch.cat((freqs, freqs), dim=-1).to(k.device)
+    Never called directly: _uncache_rotary_embeddings rebinds this code object onto the rotary module, so
+    ``torch`` and ``apply_rotary_pos_emb`` below resolve in that module's globals, not in this file's.
+    """
+    positions = torch.arange(k.shape[-2], device=k.device).type_as(self.inv_freq)  # noqa: F821
+    freqs = torch.einsum("i,j->ij", positions, self.inv_freq)  # noqa: F821
+    emb = torch.cat((freqs, freqs), dim=-1).to(k.device)  # noqa: F821
     cos = emb.cos()[None, :, :]
     sin = emb.sin()[None, :, :]
-    return helpers.apply_rotary_pos_emb(q, cos, sin), helpers.apply_rotary_pos_emb(k, cos, sin)
+    return apply_rotary_pos_emb(q, cos, sin), apply_rotary_pos_emb(k, cos, sin)  # noqa: F821
+
+
+def _make_uncached_rotary_forward(module):
+    """Build the replacement forward inside ``module``'s namespace.
+
+    verl loads this reward file by path as ``custom_module_<hash>`` and never registers it in sys.modules
+    (verl/utils/import_utils.py).  Dynamo imports the defining module of every function it inlines, so a
+    function defined here fails to compile with "No module named custom_module_...".  Running the body in the
+    rotary module's globals keeps the traced function inside a normally importable module.
+    """
+    missing = [name for name in ("torch", "apply_rotary_pos_emb") if name not in vars(module)]
+    if missing:
+        raise RuntimeError(f"rotary module {module.__name__} lacks {missing}")
+    forward = types.FunctionType(_uncached_rotary_forward_template.__code__, vars(module), "forward")
+    forward.__doc__ = _uncached_rotary_forward_template.__doc__
+    forward._verl_uncached_rotary = True
+    return forward
 
 
 def _uncache_rotary_embeddings(root) -> list[str]:
@@ -150,13 +168,14 @@ def _uncache_rotary_embeddings(root) -> list[str]:
     patched = []
     for submodule in root.modules():
         cls = type(submodule)
-        if cls.forward is _uncached_rotary_forward:
+        if getattr(cls.forward, "_verl_uncached_rotary", False):
             continue
         if not (hasattr(submodule, "_seq_len_cached") and hasattr(submodule, "inv_freq")):
             continue
-        if not hasattr(inspect.getmodule(cls), "apply_rotary_pos_emb"):
-            raise RuntimeError(f"unrecognised rotary embedding {cls.__module__}.{cls.__qualname__}")
-        cls.forward = _uncached_rotary_forward
+        module = inspect.getmodule(cls)
+        if module is None:
+            raise RuntimeError(f"cannot locate the module of rotary embedding {cls.__qualname__}")
+        cls.forward = _make_uncached_rotary_forward(module)
         patched.append(f"{cls.__module__}.{cls.__qualname__}")
     return patched
 
@@ -217,7 +236,10 @@ def _compile_shared_decoder(module) -> None:
         decoder = shared_decoder(tok_path)
         if not getattr(decoder, "_verl_detokenize_compiled", False):
             patched = _uncache_rotary_embeddings(decoder.tok)
-            print(f"[dplm2_reward] compiling DPLM2 detokenize; uncached rotary classes: {patched}", file=sys.stderr)
+            # log the module name: verl loads this file by path, and which copy runs decides whether dynamo
+            # can import the traced function's module (see _make_uncached_rotary_forward)
+            print(f"[dplm2_reward] ({__name__}) compiling DPLM2 detokenize; uncached rotary: {patched}",
+                  file=sys.stderr, flush=True)
             decoder.tok.detokenize = _compile_with_eager_fallback(
                 decoder.tok.detokenize, compile_dynamic, "DPLM2 detokenize"
             )
