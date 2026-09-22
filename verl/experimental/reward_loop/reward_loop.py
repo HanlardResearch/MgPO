@@ -407,11 +407,22 @@ class RewardLoopManager:
             )
 
     def compute_rm_score(self, data: DataProto) -> DataProto:
+        cost_power = int(os.environ.get("VERL_REWARD_STRUCTURE_COST_POWER", "0"))
+        if cost_power not in (0, 2, 3):
+            raise ValueError("VERL_REWARD_STRUCTURE_COST_POWER must be 0, 2, or 3")
         if self.reward_model_manager is not None:
             self.reward_model_manager.wake_up()
 
         num_workers = len(self.reward_loop_workers)
-        padded_data, pad_size = pad_dataproto_to_divisor(data, num_workers)
+        dispatch_order = None
+        dispatch_data = data
+        if cost_power:
+            from .structure_partition import structure_partition_order
+
+            dispatch_order = structure_partition_order(data, num_workers, cost_power)
+            if dispatch_order is not None:
+                dispatch_data = data.select_idxs(dispatch_order)
+        padded_data, pad_size = pad_dataproto_to_divisor(dispatch_data, num_workers)
         chunks = padded_data.chunk(num_workers)
         outputs = ray.get(
             [
@@ -422,6 +433,13 @@ class RewardLoopManager:
         outputs_flat = [item for sublist in outputs for item in sublist]
         if pad_size > 0:
             outputs_flat = outputs_flat[: len(data)]
+
+        # Restore outputs before assembling scalar/token rewards and metadata.
+        if dispatch_order is not None:
+            restored = [None] * len(data)
+            for original_index, output in zip(dispatch_order, outputs_flat, strict=True):
+                restored[original_index] = output
+            outputs_flat = restored
 
         # compute rm score
         scores = [item["reward_score"] for item in outputs_flat]

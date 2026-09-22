@@ -105,6 +105,7 @@ class MuPOConfig(BaseConfig):
     mgpo_use_pseudo_importance: bool = False
     mgpo_advantage_epsilon: float = 1e-4
     mgpo_mutation_workers: int = 0
+    mgpo_incremental_anchor_rescore: bool = False
 
 
 @dataclass

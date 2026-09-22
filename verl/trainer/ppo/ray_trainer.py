@@ -884,6 +884,7 @@ class RayPPOTrainer:
         batch: DataProto,
         grouped_rows: dict[Any, list[int]],
         expected_sequences: dict[Any, str],
+        repaired_rows: Optional[list[int]] = None,
     ) -> tuple[DataProto, int, int]:
         """Normalize sampled anchors to the Swift three-block C5 contract.
 
@@ -921,6 +922,8 @@ class RayPPOTrainer:
                     if key in updated.batch:
                         batch.batch[key][row_index] = updated.batch[key][0]
                 repaired += 1
+                if repaired_rows is not None:
+                    repaired_rows.append(row_index)
         if repaired:
             print(
                 f"[C5] canonicalized sampled anchors repaired={repaired} invalid={invalid} "
@@ -929,13 +932,55 @@ class RayPPOTrainer:
             )
         return batch, repaired, invalid
 
-    def _score_mgpo_batch(self, batch: DataProto) -> DataProto:
+    def _score_mgpo_batch(self, batch: DataProto, rows: Optional[list[int]] = None) -> DataProto:
         # ``use_rm`` only means that a standalone neural reward-model worker is
         # configured.  MGPO also supports the colocated reward loop backed by a
         # custom reward function, which is the DPLM2 setup used by our jobs.
         # RewardLoopManager is initialized for both modes.
         if self.reward_loop_manager is None:
             raise ValueError("MGPO evolution requires the colocated reward loop to score every generation")
+        if rows is not None:
+            indices = np.asarray(rows)
+            if indices.ndim != 1:
+                raise ValueError("MGPO rescore rows must be unique row indices")
+            if len(indices) == 0:
+                return batch
+            if indices.dtype.kind not in "iu" or len(set(indices.tolist())) != len(indices):
+                raise ValueError("MGPO rescore rows must be unique integer row indices")
+            if indices.min() < 0 or indices.max() >= len(batch):
+                raise ValueError("MGPO rescore row index out of range")
+            # Reuse only this batch's immediately preceding full scoring pass.
+            # Missing/schema-changing rewards fall back to the original full pass.
+            old_keys = batch.meta_info.get("reward_extra_keys")
+            if "rm_scores" not in batch.batch or old_keys is None or len(indices) == len(batch):
+                return self._score_mgpo_batch(batch)
+            subset = batch.select_idxs(indices)
+            subset.meta_info = dict(batch.meta_info)
+            del subset.batch["rm_scores"]
+            reward_output = self._compute_reward_colocate(subset)
+            new_keys = reward_output.meta_info.get("reward_extra_keys", [])
+            if (set(reward_output.batch.keys()) != {"rm_scores"}
+                    or set(new_keys) != set(old_keys)
+                    or set(reward_output.non_tensor_batch) != set(old_keys)
+                    or any(key not in batch.non_tensor_batch for key in old_keys)
+                    or reward_output.batch["rm_scores"].shape != (len(indices), *batch.batch["rm_scores"].shape[1:])
+                    or reward_output.batch["rm_scores"].dtype != batch.batch["rm_scores"].dtype
+                    or any(
+                        reward_output.non_tensor_batch[key].shape
+                        != (len(indices), *batch.non_tensor_batch[key].shape[1:])
+                        or reward_output.non_tensor_batch[key].dtype != batch.non_tensor_batch[key].dtype
+                        for key in new_keys
+                    )):
+                return self._score_mgpo_batch(batch)
+            # Replace the entire reward row: canonicalization may move EOS,
+            # and leaving the old terminal reward would count it twice.
+            batch.batch["rm_scores"][indices] = reward_output.batch["rm_scores"].to(
+                batch.batch["rm_scores"].device
+            )
+            for key in new_keys:
+                batch.non_tensor_batch[key][indices] = reward_output.non_tensor_batch[key]
+            batch.meta_info = dict(batch.meta_info, reward_extra_keys=list(new_keys))
+            return batch
         if "rm_scores" in batch.batch:
             del batch.batch["rm_scores"]
         reward_output = self._compute_reward_colocate(batch)
@@ -1557,11 +1602,15 @@ class RayPPOTrainer:
         score_started = time.perf_counter()
         anchor_batch = self._score_mgpo_batch(anchor_batch)
         self._log_reward_component_snapshot(anchor_batch, metrics, "raw_anchor")
+        repaired_rows: list[int] = []
         anchor_batch, pre_repaired_anchor_count, pre_invalid_anchor_count = self._canonicalize_anchor_batch(
-            anchor_batch, grouped_rows, expected_sequences
+            anchor_batch, grouped_rows, expected_sequences, repaired_rows=repaired_rows
         )
         if pre_repaired_anchor_count:
-            anchor_batch = self._score_mgpo_batch(anchor_batch)
+            # Subset scoring requires a row-local, deterministic reward function.
+            # Keep arbitrary/custom MGPO reward functions on the full-batch path.
+            rescore_rows = repaired_rows if mupo_config.get("mgpo_incremental_anchor_rescore", False) else None
+            anchor_batch = self._score_mgpo_batch(anchor_batch, rows=rescore_rows)
         self._log_reward_component_snapshot(anchor_batch, metrics, "anchor")
         evolution_reward_seconds += time.perf_counter() - score_started
         records_by_group = {}

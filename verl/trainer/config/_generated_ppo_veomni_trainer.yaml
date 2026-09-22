@@ -82,6 +82,8 @@ actor_rollout_ref:
     policy_loss:
       _target_: verl.workers.config.PolicyLossConfig
       loss_mode: vanilla
+      mupo_mutant_loss_weight: 0.003
+      mupo_ratio_log_cap: 4.0
       clip_cov_ratio: 0.0002
       clip_cov_lb: 1.0
       clip_cov_ub: 5.0
@@ -279,6 +281,7 @@ actor_rollout_ref:
     dtype: bfloat16
     gpu_memory_utilization: 0.5
     ignore_eos: false
+    eos_token_id: null
     enforce_eager: false
     cudagraph_capture_sizes: null
     free_cache_engine: true
@@ -739,6 +742,7 @@ reward:
     _target_: verl.workers.config.reward.RewardManagerConfig
     source: register
     name: naive
+    skip_special_tokens: true
     module:
       _target_: verl.trainer.config.config.ModuleConfig
       path: null
@@ -815,6 +819,45 @@ algorithm:
   lam: 1.0
   adv_estimator: gae
   norm_adv_by_std_in_grpo: true
+  mupo:
+    _target_: verl.trainer.config.MuPOConfig
+    enabled: false
+    objective: anchor_only
+    strategy: standard_ga
+    anchor_only: true
+    children_per_group: 0
+    response_mutation_enabled: true
+    mutation_rate: 0.05
+    vocabulary_size: 8192
+    seed: 0
+    mutant_sft_weight: 0.0
+    evolution_generations: 8
+    candidate_pool_size: 64
+    quality_slots: 6
+    quality_slack_start: 0.09
+    quality_slack_end: 0.02
+    initial_mean_slack: 0.02
+    sequential_quality_slack: 0.03
+    sequential_novelty_margin: 0.002
+    sequential_archive_add_margin: 0.01
+    sequential_max_archive_size: 64
+    mutant_baseline: top25
+    mutant_sft_loss_weight: 0.003
+    mgpo_generations: 7
+    mgpo_mutants_per_generation: 8
+    mgpo_candidate_pool_size: 64
+    mgpo_quality_slots: 6
+    mgpo_quality_slack_start: 0.09
+    mgpo_quality_slack_end: 0.02
+    mgpo_initial_mean_slack: 0.02
+    mgpo_num_groups: 3
+    mgpo_samples_per_group: 8
+    mgpo_group_weight_floor: 0.2
+    mgpo_median_pseudo_ratio: 0.5
+    mgpo_use_pseudo_importance: false
+    mgpo_advantage_epsilon: 0.0001
+    mgpo_mutation_workers: 0
+    mgpo_incremental_anchor_rescore: false
   filter_groups:
     _target_: verl.trainer.config.FilterGroupsConfig
     enable: false
@@ -912,6 +955,7 @@ trainer:
   - wandb
   log_val_generations: 0
   rollout_data_dir: null
+  mgpo_raw_anchor_data_dir: null
   validation_data_dir: null
   nnodes: 1
   n_gpus_per_node: 8
@@ -923,6 +967,7 @@ trainer:
   val_only: false
   test_freq: -1
   critic_warmup: 0
+  detail_time: false
   default_hdfs_dir: null
   del_local_ckpt_after_load: false
   default_local_dir: checkpoints/${trainer.project_name}/${trainer.experiment_name}

@@ -16,6 +16,7 @@ import threading
 import traceback
 import types
 from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -251,6 +252,16 @@ def _compile_shared_decoder(module) -> None:
 
 
 class _StructuralScorers:
+    def _decode_request(self):
+        # Older plugins remain compatible; the matching candidate decoder enables
+        # request-level release for predictions AND scalar reference decodes.
+        decoder_fn = getattr(self.lddt, "_decoder", None)
+        if not callable(decoder_fn):
+            return nullcontext()
+        decoder = decoder_fn()
+        scope = getattr(decoder, "defer_cache_release", None)
+        return scope() if callable(scope) else nullcontext()
+
     def __init__(self) -> None:
         root = Path(os.environ.get(
             "DPLM2_REWARD_PLUGIN_DIR",
@@ -318,7 +329,7 @@ class _StructuralScorers:
             "messages": [[] for _ in completions],
             "meta": [extra.get("meta", {}) for extra in extras],
         }
-        with self._score_lock:
+        with self._score_lock, self._decode_request():
             structural_ok = True
             try:
                 lddt = [float(value) for value in self.lddt(list(completions), **kwargs)]
@@ -360,7 +371,7 @@ class _StructuralScorers:
             "messages": [[] for _ in completions],
             "meta": [extra.get("meta", {}) for extra in extras],
         }
-        with self._score_lock:
+        with self._score_lock, self._decode_request():
             try:
                 return local_fn(list(completions), **kwargs)
             except Exception as exc:

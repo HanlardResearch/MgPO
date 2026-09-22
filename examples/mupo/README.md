@@ -58,3 +58,7 @@ bash examples/mupo/rjob_train_mgpo.sh
 Start with one prompt because a single MGPO step evaluates 56 additional
 structures.  The launcher keeps W&B offline with project `verl-mupo` and uses
 the configured 4B checkpoint by default.
+
+## DPLM2 batch decode and incremental rescoring
+
+The serial opt-in launcher, measured timing scopes, and numerical limitations are documented in [BATCH_INCREMENTAL.md](BATCH_INCREMENTAL.md).
