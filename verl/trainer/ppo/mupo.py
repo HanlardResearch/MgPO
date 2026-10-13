@@ -832,6 +832,16 @@ def select_isle_population(paths: Sequence[Sequence[int]], fitness: Sequence[flo
     return QDSelectionResult(selected_indices=tuple(selected[:population_size]))
 
 
+def mgpo_rows_whose_old_log_prob_reaches_the_loss(is_mutant) -> np.ndarray:
+    """Positions of the anchor rows: the only rows whose old log prob the MGPO loss reads.
+
+    ``compute_policy_loss_mgpo`` weights a row by ``where(row_is_mutant, 1, anchor_topr)``, so a
+    mutant row's old log prob never reaches the gradient.
+    """
+    flags = np.asarray(is_mutant, dtype=bool).reshape(-1)
+    return np.flatnonzero(~flags)
+
+
 def epsilon_lexicase_indices(cases: Sequence[Sequence[float]], k: int, seed: int) -> tuple[int, ...]:
     """Online epsilon-lexicase using only trainer-supplied, non-GT cases."""
     if not cases or not cases[0] or any(len(case) != len(cases[0]) for case in cases):

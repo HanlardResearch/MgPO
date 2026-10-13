@@ -55,6 +55,7 @@ from verl.trainer.ppo.mupo import (
     final_dplm2_path,
     MutantCompletion,
     mapx_cell,
+    mgpo_rows_whose_old_log_prob_reaches_the_loss,
     normalized_lfq_distance,
     path_novelty,
     select_isle_population,
@@ -2697,7 +2698,74 @@ class RayPPOTrainer:
 
         return ref_log_prob
 
-    def _compute_old_log_prob(self, batch: DataProto):
+    def _old_log_prob_rows(self, batch: DataProto):
+        """Rows the old-log-prob pass must cover; ``None`` means every row.
+
+        Narrowing is opt-in (``MGPO_NARROW_OLD_LOG_PROB=1``) and only taken when nothing else in the
+        step reads a mutant row's old log prob and the kept rows' numbers cannot change shape.
+        """
+        if os.environ.get("MGPO_NARROW_OLD_LOG_PROB", "0") != "1":
+            return None
+        actor_config = self.config.actor_rollout_ref.actor
+        if actor_config.get("policy_loss", {}).get("loss_mode", "vanilla") != "mgpo":
+            return None
+        if "mgpo_is_mutant" not in batch.batch:
+            return None
+        if self.config.algorithm.get("use_kl_in_reward", False):
+            return None
+        # The distillation loss can run its own policy loss (default vanilla) over every row's old log prob.
+        if is_distillation_enabled(self.config.get("distillation")):
+            return None
+        if self.config.algorithm.adv_estimator in (
+            AdvantageEstimator.OPTIMAL_TOKEN_BASELINE,
+            AdvantageEstimator.TIR_OPTIMAL_TOKEN_BASELINE,
+        ):
+            return None
+        if "rollout_log_probs" in batch.batch:
+            return None
+        if actor_config.get("calculate_sum_pi_squared", False):
+            return None
+        strategy = actor_config.get("strategy", "")
+        if strategy in ("megatron", "veomni"):
+            if str(actor_config.get(strategy, {}).get("router_replay", {}).get("mode", "disabled")) != "disabled":
+                return None
+        if actor_config.get("enable_rollout_routing_replay", False):
+            return None
+        if "routed_experts" in batch.batch:
+            return None
+        if not actor_config.get("use_dynamic_bsz", False):
+            return None
+        # The token-budget packer caps each micro-batch at this many rows.  Only a cap of one keeps every kept
+        # row in a micro-batch of its own, so dropping the mutants cannot regroup (or re-pad) an anchor.
+        if self.config.actor_rollout_ref.rollout.get("log_prob_micro_batch_size_per_gpu", None) != 1:
+            return None
+        # BSHD padded to the pass maximum would change the kept rows' shapes when the pass shrinks.
+        if not self.config.actor_rollout_ref.model.get("use_remove_padding", False):
+            if strategy in ("megatron", "veomni"):
+                if actor_config.get(strategy, {}).get("pad_bshd_to_minibatch_max", True):
+                    return None
+        rows = mgpo_rows_whose_old_log_prob_reaches_the_loss(
+            batch.batch["mgpo_is_mutant"].detach().cpu().numpy()
+        )
+        if rows.shape[0] == 0 or rows.shape[0] == len(batch):
+            return None
+        dp_size = self._get_dp_size(self.actor_rollout_wg, "actor")
+        if dp_size > 0 and rows.shape[0] % dp_size != 0:
+            return None
+        return rows
+
+    def _compute_old_log_prob(self, batch: DataProto, rows=None):
+        """Old-log-prob forward pass; with ``rows`` only those rows are run and the rest stay zero."""
+        full_batch = batch
+        if rows is not None:
+            batch = batch.select_idxs(rows)
+            # select_idxs shares meta_info; copy it and recount the per-row token numbers so the MFU
+            # report and the actor update's own counts stay correct.
+            batch.meta_info = dict(batch.meta_info)
+            if "global_token_num" in batch.meta_info:
+                batch.meta_info["global_token_num"] = torch.sum(
+                    batch.batch["attention_mask"], dim=-1
+                ).tolist()
         # TODO: remove step 1, 2, 4 after we make the whole training tensordict and padding free
         # step 1: convert dataproto to tensordict.
         batch_td = batch.to_tensordict()
@@ -2730,6 +2798,14 @@ class RayPPOTrainer:
             result["routed_experts"] = routed_experts
         if sum_pi_squared is not None:
             result["sum_pi_squared"] = sum_pi_squared.float()
+        if rows is not None:
+            row_index = torch.as_tensor(rows, dtype=torch.long)
+            scattered = {}
+            for key, value in result.items():
+                full = value.new_zeros((len(full_batch),) + tuple(value.shape[1:]))
+                full[row_index.to(value.device)] = value
+                scattered[key] = full
+            result = scattered
         old_log_prob = tu.get_tensordict(result)
         old_log_prob = DataProto.from_tensordict(old_log_prob)
         return old_log_prob, old_log_prob_mfu
@@ -3116,9 +3192,42 @@ class RayPPOTrainer:
                         )
                     else:  # Recompute old_log_probs
                         with marked_timer("old_log_prob", timing_raw, color="blue"):
-                            old_log_prob, old_log_prob_mfu = self._compute_old_log_prob(batch)
+                            old_log_prob_rows = self._old_log_prob_rows(batch)
+                            old_log_prob, old_log_prob_mfu = self._compute_old_log_prob(
+                                batch, rows=old_log_prob_rows
+                            )
+                            if (old_log_prob_rows is not None and self.global_steps == 1
+                                    and os.environ.get("MGPO_VERIFY_OLD_LOG_PROB_ROWS", "0") == "1"):
+                                verify_started = time.perf_counter()
+                                reference, _ = self._compute_old_log_prob(batch)
+                                kept = torch.as_tensor(old_log_prob_rows, dtype=torch.long)
+                                got = old_log_prob.batch["old_log_probs"][kept]
+                                want = reference.batch["old_log_probs"][kept.to(reference.batch.device)]
+                                mask = batch.batch["response_mask"][kept].to(torch.bool)
+                                diff = (got.to(want.device) - want).abs()[mask.to(want.device)]
+                                verify = {
+                                    "debug/old_log_prob_narrow_rows": float(len(old_log_prob_rows)),
+                                    "debug/old_log_prob_narrow_max_abs_diff": (
+                                        float(diff.max().item()) if diff.numel() else 0.0
+                                    ),
+                                    "debug/old_log_prob_narrow_bitwise_equal": float(torch.equal(
+                                        got.to(want.device)[mask.to(want.device)], want[mask.to(want.device)]
+                                    )),
+                                    "debug/old_log_prob_verify_seconds": time.perf_counter() - verify_started,
+                                }
+                                metrics.update(verify)
+                                print("[old_log_prob_verify] " + json.dumps(verify), flush=True)
+                                del reference
                             entropys = old_log_prob.batch["entropys"]
                             response_masks = batch.batch["response_mask"]
+                            entropy_row_fraction = 1.0
+                            if old_log_prob_rows is not None:
+                                # Skipped rows hold an unmeasured zero entropy; report the anchors only.
+                                kept = torch.as_tensor(old_log_prob_rows, dtype=torch.long)
+                                entropys = entropys[kept.to(entropys.device)]
+                                response_masks = response_masks[kept.to(response_masks.device)]
+                                entropy_row_fraction = len(old_log_prob_rows) / max(len(batch), 1)
+                            metrics["actor/entropy_measured_row_fraction"] = entropy_row_fraction
                             actor_config = self.config.actor_rollout_ref.actor
                             entropy_agg = agg_loss(
                                 loss_mat=entropys,
