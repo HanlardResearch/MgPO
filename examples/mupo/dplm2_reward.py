@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import importlib.util
 import inspect
+import json
 import os
 import re
 import sys
 import threading
+import time
 import traceback
 import types
 from collections import Counter
@@ -276,6 +278,10 @@ class _StructuralScorers:
         # CUDA decoder is shared but is not documented as thread-safe, so guard
         # decode/scoring to prevent concurrent mutation of one decoder object.
         self._score_lock = threading.RLock()
+        self._module = None
+        # Stage timings of the most recent score_batch (seconds); see
+        # DPLM2_STAGE_TIMING below.  Empty for plugins without STAGE_TIMES.
+        self.last_timing: dict[str, float] = {}
         try:
             plugin_path = root / "dplm2_lddt_reward.py"
             if not plugin_path.is_file():
@@ -292,6 +298,7 @@ class _StructuralScorers:
                 )
             module = _load_module(plugin_path)
             _compile_shared_decoder(module)
+            self._module = module
             self.lddt = module.DPLM2LddtCA()
             self.tm_align = module.DPLM2TMAlign()
             # Constructing the ORM alone is lazy: the decoder is normally
@@ -329,28 +336,66 @@ class _StructuralScorers:
             "messages": [[] for _ in completions],
             "meta": [extra.get("meta", {}) for extra in extras],
         }
-        with self._score_lock, self._decode_request():
-            structural_ok = True
-            try:
-                lddt = [float(value) for value in self.lddt(list(completions), **kwargs)]
-            except Exception as exc:
-                print(f"[dplm2_reward] lddt failure: {type(exc).__name__}: {exc}", file=sys.stderr)
-                if _env_enabled("DPLM2_FAIL_ON_STRUCTURAL_ERROR", True):
-                    raise RuntimeError(
-                        "DPLM2 lddt_ca scoring failed; refusing to record an invalid zero reward"
-                    ) from exc
-                structural_ok = False
-                lddt = [0.0] * len(completions)
-            try:
-                tm_align = [float(value) for value in self.tm_align(list(completions), **kwargs)]
-            except Exception as exc:
-                print(f"[dplm2_reward] tm_align failure: {type(exc).__name__}: {exc}", file=sys.stderr)
-                if _env_enabled("DPLM2_FAIL_ON_STRUCTURAL_ERROR", True):
-                    raise RuntimeError(
-                        "DPLM2 TM-align scoring failed; refusing to record an invalid zero reward"
-                    ) from exc
-                structural_ok = False
-                tm_align = [0.0] * len(completions)
+        # Scorers built without __init__ (tests, older pickles) have no plugin module recorded.
+        module = getattr(self, "_module", None)
+        stage_times = getattr(module, "STAGE_TIMES", None)
+        fused = getattr(module, "score_lddt_tm", None)
+        use_fused = callable(fused) and _env_enabled("DPLM2_FUSED_STRUCT", False)
+        # STAGE_TIMES is module-global: reset and copy it under the same lock that serialises scoring.
+        with self._score_lock:
+            if stage_times is not None:
+                stage_times.clear()
+            t_start = time.perf_counter()
+            with self._decode_request():
+                structural_ok = True
+                scored = False
+                if use_fused:
+                    # One prep pass, chunked decode, TM-align overlapped with decode.
+                    try:
+                        lddt_raw, tm_raw = fused(self.lddt, self.tm_align, list(completions), **kwargs)
+                        lddt = [float(value) for value in lddt_raw]
+                        tm_align = [float(value) for value in tm_raw]
+                        scored = True
+                    except Exception as exc:
+                        print(f"[dplm2_reward] fused structural failure: {type(exc).__name__}: {exc}",
+                              file=sys.stderr)
+                        if _env_enabled("DPLM2_FAIL_ON_STRUCTURAL_ERROR", True):
+                            raise RuntimeError(
+                                "DPLM2 structural scoring failed; refusing to record an invalid zero reward"
+                            ) from exc
+                        # Fail-open: rescore with the two-pass path so a failure on one metric only
+                        # zeroes that metric, exactly as without the fused path.
+                        use_fused = False
+                if not scored:
+                    try:
+                        lddt = [float(value) for value in self.lddt(list(completions), **kwargs)]
+                    except Exception as exc:
+                        print(f"[dplm2_reward] lddt failure: {type(exc).__name__}: {exc}", file=sys.stderr)
+                        if _env_enabled("DPLM2_FAIL_ON_STRUCTURAL_ERROR", True):
+                            raise RuntimeError(
+                                "DPLM2 lddt_ca scoring failed; refusing to record an invalid zero reward"
+                            ) from exc
+                        structural_ok = False
+                        lddt = [0.0] * len(completions)
+                    try:
+                        tm_align = [float(value) for value in self.tm_align(list(completions), **kwargs)]
+                    except Exception as exc:
+                        print(f"[dplm2_reward] tm_align failure: {type(exc).__name__}: {exc}", file=sys.stderr)
+                        if _env_enabled("DPLM2_FAIL_ON_STRUCTURAL_ERROR", True):
+                            raise RuntimeError(
+                                "DPLM2 TM-align scoring failed; refusing to record an invalid zero reward"
+                            ) from exc
+                        structural_ok = False
+                        tm_align = [0.0] * len(completions)
+                t_scored = time.perf_counter()
+            # Leaving _decode_request() returns cached CUDA blocks; time it separately.
+            t_end = time.perf_counter()
+            timing = dict(stage_times or {})
+        timing.update({"mode": 1.0 if use_fused else 0.0, "rows_in": float(len(completions)),
+                       "structural_s": t_scored - t_start, "release_s": t_end - t_scored})
+        self.last_timing = timing
+        if _env_enabled("DPLM2_STAGE_TIMING", False):
+            print("[dplm2_timing] " + json.dumps({k: round(v, 4) for k, v in timing.items()}), flush=True)
         # Fallback mode is explicitly diagnostic; make it visible to the
         # reward metrics instead of claiming structural scores are valid.
         return lddt, tm_align, float(structural_ok)

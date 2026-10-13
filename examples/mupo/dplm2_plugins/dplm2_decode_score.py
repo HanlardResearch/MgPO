@@ -91,6 +91,54 @@ def _lddt_pointset(pred, ref, res_id=None, cutoff=15.0):
     return float(s[mask].sum() / mask.sum())
 
 
+def _pairwise_dist_torch(x):
+    """(B,M,3) float64 -> (B,M,M) Euclidean distances.
+
+    Mirrors ``np.linalg.norm(x[:, None] - x[None], axis=-1)``: the three squared
+    components are summed left to right, then one correctly rounded sqrt.  Each
+    op is a separate eager kernel, so no FMA contraction changes the rounding.
+    """
+    diff = x[:, :, None, :] - x[:, None, :, :]
+    sq = diff * diff
+    return torch.sqrt((sq[..., 0] + sq[..., 1]) + sq[..., 2])
+
+
+@torch.no_grad()
+def lddt_ca_torch_batch(pred_cas, ref_cas, device, cutoff=15.0):
+    """GPU lDDT-CA for equal-length chains; same definition as :func:`lddt_ca`.
+
+    ``pred_cas`` / ``ref_cas``: sequences of (L,3) arrays, all with the same L.
+    Computed in float64.  Per-pair scores are multiples of 1/4, so the masked
+    sums and counts are exact and only the distance rounding could differ from
+    numpy.  Bitwise equality is checked on the CPU device by
+    tests/trainer/ppo/test_dplm2_fused_reward.py and was observed on H200 in a
+    3 x 2048-row replay against the numpy path; it relies on IEEE float64 add and
+    sqrt with no FMA contraction and is not otherwise proven for other devices.
+    """
+    if len(pred_cas) != len(ref_cas):
+        raise ValueError("pred/ref batch lengths differ")
+    if not pred_cas:
+        return []
+    lengths = {min(len(p), len(r)) for p, r in zip(pred_cas, ref_cas, strict=False)}
+    if len(lengths) != 1:
+        raise ValueError(f"lddt_ca_torch_batch needs equal lengths, got {sorted(lengths)}")
+    M = lengths.pop()
+    if M < 2:
+        return [0.0] * len(pred_cas)
+    pred = torch.from_numpy(np.stack([np.asarray(p, np.float64)[:M] for p in pred_cas])).to(device)
+    ref = torch.from_numpy(np.stack([np.asarray(r, np.float64)[:M] for r in ref_cas])).to(device)
+    pd = _pairwise_dist_torch(pred)
+    nd = _pairwise_dist_torch(ref)
+    eye = torch.eye(M, dtype=torch.bool, device=pred.device)
+    mask = (nd < cutoff) & ~eye
+    delta = torch.abs(nd - pd)
+    score = sum((delta < t).to(torch.float64) for t in LDDT_THRESHOLDS) / len(LDDT_THRESHOLDS)
+    num = (score * mask).sum(dim=(1, 2))
+    den = mask.sum(dim=(1, 2)).to(torch.float64)
+    out = torch.where(den > 0, num / den.clamp_min(1), torch.zeros_like(num))
+    return [float(v) for v in out.cpu().tolist()]
+
+
 def lddt_atoms(pred37, pmask, ref37, rmask, cutoff=15.0, exclude_intra_residue=False):
     """All-(heavy-)atom lDDT over atoms valid in BOTH pred & ref.
 

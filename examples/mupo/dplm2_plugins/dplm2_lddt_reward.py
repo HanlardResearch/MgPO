@@ -43,6 +43,7 @@ import tempfile
 import threading
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from time import perf_counter as _perf
 
 # make `dplm2_decode_score` importable regardless of swift's cwd
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -51,11 +52,27 @@ from dplm2_decode_score import (  # noqa: E402
     DPLM2Decoder,
     lddt_atoms,
     lddt_ca,
+    lddt_ca_torch_batch,
     local_lddt_ca,  # noqa: E402
     parse_fullres_ids,
     tm_score_ca,
 )
 from swift.rewards import ORM, orms  # noqa: E402
+
+# Per-request stage timings (seconds).  The adapter resets this before each
+# score_batch and reads it afterwards; keys are "<metric>.<stage>" for the
+# two-pass path and "fused.<stage>" for score_lddt_tm.  Cheap: a few
+# perf_counter calls per request, not per row.
+STAGE_TIMES = {}
+
+
+def _stage_add(key, seconds):
+    STAGE_TIMES[key] = STAGE_TIMES.get(key, 0.0) + seconds
+
+
+def _lddt_on_gpu():
+    return os.environ.get("DPLM2_LDDT_DEVICE", "cpu").strip().lower() in ("gpu", "cuda")
+
 
 _DEFAULT_TOK = "/mnt/shared-storage-user/ai4sreason/wangaoran/airkingbd_struct_tokenizer_local_path_20260510"
 _DEFAULT_TMALIGN_BIN = (
@@ -150,13 +167,27 @@ def _shared_decode_atom37_batch(tok_path, token_ids_list, aa_list):
     A chain exceeding this work budget still runs alone; this is not a hard VRAM
     limit. Returns CPU arrays in input order. Singleton chunks use scalar decode.
     """
+    results = [None] * len(token_ids_list)
+    for group in _iter_decode_atom37_batch(tok_path, token_ids_list, aa_list):
+        for idx, result in group:
+            results[idx] = result
+    return results
+
+
+def _iter_decode_atom37_batch(tok_path, token_ids_list, aa_list):
+    """Generator form of :func:`_shared_decode_atom37_batch`.
+
+    Yields lists of ``(input_index, (atom37, mask))``: first all cache hits, then
+    one list per decoded chunk, in exactly the chunk order and composition of the
+    batched path (so results are bitwise identical).  Lets callers start CPU
+    scoring of a chunk while the next chunk decodes.
+    """
     cache_size = _decode_cache_size()
     batch_limit = max(1, int(os.environ.get("DPLM2_DECODE_BATCH_SIZE", "16")))
     pair_limit = max(0, int(os.environ.get("DPLM2_DECODE_MAX_PAIR_TOKENS", "750000")))
     if len(token_ids_list) != len(aa_list):
         raise ValueError("token and sequence batch lengths differ")
-    n = len(token_ids_list)
-    results = [None] * n
+    hits = []
     to_decode = []
     for i, (token_ids, aa) in enumerate(zip(token_ids_list, aa_list, strict=False)):
         token_ids = tuple(int(t) for t in token_ids)
@@ -166,11 +197,13 @@ def _shared_decode_atom37_batch(tok_path, token_ids_list, aa_list):
                 cached = _SHARED_DECODE_CACHE.get(key)
                 if cached is not None:
                     _SHARED_DECODE_CACHE.move_to_end(key)
-                    results[i] = cached
+                    hits.append((i, cached))
                     continue
         to_decode.append((i, key, token_ids, aa))
+    if hits:
+        yield hits
     if not to_decode:
-        return results
+        return
     decoder = _shared_decoder(tok_path)
     buckets = {}
     for item in to_decode:
@@ -183,15 +216,16 @@ def _shared_decode_atom37_batch(tok_path, token_ids_list, aa_list):
         for j in range(0, len(bucket), chunk_limit):
             chunk = bucket[j : j + chunk_limit]
             decoded = decoder.decode_atom37_batch([x[2] for x in chunk], [x[3] for x in chunk])
+            group = []
             for (idx, key, ids, aa), result in zip(chunk, decoded, strict=False):
-                results[idx] = result
+                group.append((idx, result))
                 if cache_size:
                     with _SHARED_DECODE_LOCK:
                         _SHARED_DECODE_CACHE[key] = result
                         _SHARED_DECODE_CACHE.move_to_end(key)
                         while len(_SHARED_DECODE_CACHE) > cache_size:
                             _SHARED_DECODE_CACHE.popitem(last=False)
-    return results
+            yield group
 
 
 def _reset_shared_decode_state_for_tests():
@@ -440,6 +474,7 @@ class _DPLM2StructReward(ORM):
             if solution is not None
             else [label or _extract_solution(m) for label, m in zip(labels, messages, strict=False)]
         )
+        t_start = _perf()
         prepared = [None] * n
         to_decode = []  # (index, pred_ids, aa, ref37, rmask, ref_key)
         for i, (comp, aa, sid, sol, msgs, mt) in enumerate(
@@ -460,11 +495,13 @@ class _DPLM2StructReward(ORM):
                 to_decode.append((i, pred_ids, aa, ref37, rmask, self._ref_key(sid, sol, aa)))
             except Exception:
                 pass  # never crash the batch
+        t_prep = _perf()
 
         if to_decode:
             decoded = self._decode_atom37_batch([x[1] for x in to_decode], [x[2] for x in to_decode])
             for (i, pred_ids, aa, ref37, rmask, ref_key), (pred37, pmask) in zip(to_decode, decoded, strict=False):
                 prepared[i] = (pred37, pmask, ref37, rmask, aa, ref_key)
+        t_decode = _perf()
 
         valid = [item for item in prepared if item is not None]
         if self.metric == "tm_align" and len(valid) > 1 and self._tmalign_workers() > 1:
@@ -478,7 +515,143 @@ class _DPLM2StructReward(ORM):
         valid_iter = iter(valid_rewards)
         rewards = [0.0 if item is None else next(valid_iter) for item in prepared]
         self._n_calls += 1
+        t_end = _perf()
+        _stage_add(f"{self.metric}.prep", t_prep - t_start)
+        _stage_add(f"{self.metric}.decode", t_decode - t_prep)
+        _stage_add(f"{self.metric}.score", t_end - t_decode)
+        _stage_add(f"{self.metric}.rows", float(len(valid)))
         return rewards
+
+
+def score_lddt_tm(lddt_orm, tm_orm, completions, seq=None, sample_id=None, solution=None, **kwargs):
+    """Fused lDDT-CA + TM-align scoring with GPU decode / CPU scoring overlap.
+
+    Same per-row values as ``lddt_orm(...)`` followed by ``tm_orm(...)``:
+      * identical prep (reference from ``lddt_orm._ref``, same parse/length checks);
+      * identical decode chunks via :func:`_iter_decode_atom37_batch`, which also
+        fills the shared cache exactly as the two-pass path does;
+      * per-row ``_safe_score`` semantics (exceptions -> 0.0) for both metrics.
+    Differences are scheduling only: TM-align rows of a chunk are submitted to
+    ``tm_orm``'s thread pool as soon as the chunk is decoded, and lDDT runs on
+    the decoder GPU when ``DPLM2_LDDT_DEVICE=gpu`` (float64; see
+    ``lddt_ca_torch_batch``).  Returns ``(lddt_list, tm_list)``.
+    """
+    if lddt_orm.metric != "lddt_ca" or tm_orm.metric != "tm_align":
+        raise ValueError("score_lddt_tm expects (DPLM2LddtCA, DPLM2TMAlign)")
+    t_start = _perf()
+    n = len(completions)
+    messages = kwargs.get("messages") or [None] * n
+    meta = kwargs.get("meta") or [None] * n
+    seq = seq if seq is not None else [_extract_seq(m) for m in messages]
+    sample_id = sample_id if sample_id is not None else [_extract_sample_id(None, m) for m in meta]
+    labels = kwargs.get("labels") or [None] * n
+    solution = (
+        solution
+        if solution is not None
+        else [label or _extract_solution(m) for label, m in zip(labels, messages, strict=False)]
+    )
+    items = []  # (row, pred_ids, aa, ref37, rmask, ref_key)
+    for i, (comp, aa, sid, sol, msgs, mt) in enumerate(
+        zip(completions, seq, sample_id, solution, messages, meta, strict=False)
+    ):
+        aa = aa or _extract_seq(msgs)
+        sid = _extract_sample_id(sid, mt)
+        sol = sol or _extract_solution(msgs)
+        text = comp if isinstance(comp, str) else (comp[-1].get("content", "") if comp else "")
+        try:
+            ref = lddt_orm._ref(sid, sol, aa)
+            if ref is None:
+                continue
+            ref37, rmask = ref
+            pred_ids = parse_fullres_ids(text)
+            if not pred_ids or len(pred_ids) != len(aa):
+                continue
+            items.append((i, pred_ids, aa, ref37, rmask, lddt_orm._ref_key(sid, sol, aa)))
+        except Exception:
+            pass
+    t_prep = _perf()
+
+    lddt_values = [0.0] * n
+    tm_values = [0.0] * n
+    use_gpu = _lddt_on_gpu()
+    device = lddt_orm._decoder().device if (use_gpu and items) else None
+    workers = tm_orm._tmalign_workers()
+    executor = None
+    if workers > 1 and len(items) > 1:
+        if tm_orm._tm_executor is None:
+            tm_orm._tm_executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="dplm2-tmalign")
+        executor = tm_orm._tm_executor
+    tm_cpu = [0.0]
+    tm_cpu_lock = threading.Lock()
+
+    def tm_one(pred37, pmask, ref37, rmask, aa, ref_key):
+        s = _perf()
+        try:
+            return tm_orm._safe_score(pred37, pmask, ref37, rmask, aa, ref_key)
+        finally:
+            with tm_cpu_lock:
+                tm_cpu[0] += _perf() - s
+
+    futures = []  # (row, future)
+    serial_tm = []
+    t_decode = t_lddt = 0.0
+    lddt_gpu_fallbacks = 0
+    groups = _iter_decode_atom37_batch(lddt_orm._tok_path, [x[1] for x in items], [x[2] for x in items])
+    while True:
+        s = _perf()
+        try:
+            group = next(groups)
+        except StopIteration:
+            t_decode += _perf() - s
+            break
+        t_decode += _perf() - s
+        rows = []
+        for j, (pred37, pmask) in group:
+            row, _, aa, ref37, rmask, ref_key = items[j]
+            rows.append((row, pred37, pmask, ref37, rmask, aa, ref_key))
+            if executor is not None:
+                futures.append((row, executor.submit(tm_one, pred37, pmask, ref37, rmask, aa, ref_key)))
+            else:
+                serial_tm.append((row, (pred37, pmask, ref37, rmask, aa, ref_key)))
+        s = _perf()
+        if use_gpu:
+            by_len = {}
+            for r in rows:
+                by_len.setdefault(len(r[1]), []).append(r)
+            for same in by_len.values():
+                try:
+                    vals = lddt_ca_torch_batch(
+                        [r[1][:, CA_INDEX, :] for r in same], [r[3][:, CA_INDEX, :] for r in same], device
+                    )
+                except Exception:
+                    lddt_gpu_fallbacks += 1
+                    vals = [lddt_orm._safe_score(r[1], r[2], r[3], r[4], r[5], r[6]) for r in same]
+                for r, v in zip(same, vals, strict=False):
+                    lddt_values[r[0]] = float(v)
+        else:
+            for r in rows:
+                lddt_values[r[0]] = lddt_orm._safe_score(r[1], r[2], r[3], r[4], r[5], r[6])
+        t_lddt += _perf() - s
+
+    s = _perf()
+    for row, args in serial_tm:
+        tm_values[row] = tm_one(*args)
+    for row, fut in futures:
+        tm_values[row] = float(fut.result())
+    t_tm_wait = _perf() - s
+    t_end = _perf()
+    lddt_orm._n_calls += 1
+    tm_orm._n_calls += 1
+    _stage_add("fused.prep", t_prep - t_start)
+    _stage_add("fused.decode", t_decode)
+    _stage_add("fused.lddt", t_lddt)
+    _stage_add("fused.tm_wait", t_tm_wait)
+    _stage_add("fused.tm_cpu_sum", tm_cpu[0])
+    _stage_add("fused.total", t_end - t_start)
+    _stage_add("fused.rows", float(len(items)))
+    _stage_add("fused.lddt_gpu", 1.0 if use_gpu else 0.0)
+    _stage_add("fused.lddt_gpu_fallbacks", float(lddt_gpu_fallbacks))
+    return lddt_values, tm_values
 
 
 class DPLM2LddtCA(_DPLM2StructReward):
