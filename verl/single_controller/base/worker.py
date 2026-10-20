@@ -276,8 +276,14 @@ class Worker(WorkerHelper):
             # RAY_EXPERIMENTAL_NOSET_*_VISIBLE_DEVICES is set,
             # so we need to set local rank when the flag is set.
             device_name = get_resource_name()
-            local_rank = ray.get_runtime_context().get_accelerator_ids()[device_name][0]
-            os.environ["LOCAL_RANK"] = local_rank
+            _accel_id = ray.get_runtime_context().get_accelerator_ids()[device_name][0]
+            _cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+            local_rank = _accel_id
+            if _cuda_visible:
+                _ids = [x.strip() for x in _cuda_visible.split(",") if x.strip()]
+                if str(_accel_id) in _ids:
+                    local_rank = _ids.index(str(_accel_id))
+            os.environ["LOCAL_RANK"] = str(local_rank)
             get_torch_device().set_device(int(local_rank))
 
     def _configure_with_store(self, store: dict):

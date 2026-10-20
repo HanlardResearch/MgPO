@@ -933,13 +933,24 @@ class RayPPOTrainer:
             )
         return batch, repaired, invalid
 
-    def _score_mgpo_batch(self, batch: DataProto, rows: Optional[list[int]] = None) -> DataProto:
+    def _score_mgpo_batch(
+        self, batch: DataProto, rows: Optional[list[int]] = None, skip_tmalign: bool = False
+    ) -> DataProto:
         # ``use_rm`` only means that a standalone neural reward-model worker is
         # configured.  MGPO also supports the colocated reward loop backed by a
         # custom reward function, which is the DPLM2 setup used by our jobs.
         # RewardLoopManager is initialized for both modes.
         if self.reward_loop_manager is None:
             raise ValueError("MGPO evolution requires the colocated reward loop to score every generation")
+        # Evolution selection uses a cheap lddt+token_acc surrogate (skip the external
+        # TMalign subprocess); the survivor batch is re-scored with the full reward.
+        # The flag rides on each row's extra_info, which the reward loop forwards verbatim.
+        extra_infos = batch.non_tensor_batch.get("extra_info")
+        if extra_infos is not None:
+            for _i in range(len(extra_infos)):
+                _ei = dict(extra_infos[_i])
+                _ei["_skip_tmalign"] = skip_tmalign
+                extra_infos[_i] = _ei
         if rows is not None:
             indices = np.asarray(rows)
             if indices.ndim != 1:
@@ -954,7 +965,7 @@ class RayPPOTrainer:
             # Missing/schema-changing rewards fall back to the original full pass.
             old_keys = batch.meta_info.get("reward_extra_keys")
             if "rm_scores" not in batch.batch or old_keys is None or len(indices) == len(batch):
-                return self._score_mgpo_batch(batch)
+                return self._score_mgpo_batch(batch, skip_tmalign=skip_tmalign)
             subset = batch.select_idxs(indices)
             subset.meta_info = dict(batch.meta_info)
             del subset.batch["rm_scores"]
@@ -972,7 +983,7 @@ class RayPPOTrainer:
                         or reward_output.non_tensor_batch[key].dtype != batch.non_tensor_batch[key].dtype
                         for key in new_keys
                     )):
-                return self._score_mgpo_batch(batch)
+                return self._score_mgpo_batch(batch, skip_tmalign=skip_tmalign)
             # Replace the entire reward row: canonicalization may move EOS,
             # and leaving the old terminal reward would count it twice.
             batch.batch["rm_scores"][indices] = reward_output.batch["rm_scores"].to(
@@ -1601,7 +1612,9 @@ class RayPPOTrainer:
         if "response_mask" not in anchor_batch.batch:
             anchor_batch.batch["response_mask"] = compute_response_mask(anchor_batch)
         score_started = time.perf_counter()
-        anchor_batch = self._score_mgpo_batch(anchor_batch)
+        # Evolution selection uses a cheap lddt+token_acc surrogate (tm_align skipped);
+        # the survivor batch is re-scored with the full reward further below.
+        anchor_batch = self._score_mgpo_batch(anchor_batch, skip_tmalign=True)
         self._log_reward_component_snapshot(anchor_batch, metrics, "raw_anchor")
         repaired_rows: list[int] = []
         anchor_batch, pre_repaired_anchor_count, pre_invalid_anchor_count = self._canonicalize_anchor_batch(
@@ -1610,8 +1623,10 @@ class RayPPOTrainer:
         if pre_repaired_anchor_count:
             # Subset scoring requires a row-local, deterministic reward function.
             # Keep arbitrary/custom MGPO reward functions on the full-batch path.
+            # Evolution selection keeps the cheap lddt+token_acc surrogate here too;
+            # survivors are re-scored with the full reward at the end of evolution.
             rescore_rows = repaired_rows if mupo_config.get("mgpo_incremental_anchor_rescore", False) else None
-            anchor_batch = self._score_mgpo_batch(anchor_batch, rows=rescore_rows)
+            anchor_batch = self._score_mgpo_batch(anchor_batch, rows=rescore_rows, skip_tmalign=True)
         self._log_reward_component_snapshot(anchor_batch, metrics, "anchor")
         evolution_reward_seconds += time.perf_counter() - score_started
         records_by_group = {}
@@ -1772,7 +1787,7 @@ class RayPPOTrainer:
 
             proposal_batch = DataProto.concat([record["batch"] for record in pending])
             score_started = time.perf_counter()
-            proposal_batch = self._score_mgpo_batch(proposal_batch)
+            proposal_batch = self._score_mgpo_batch(proposal_batch, skip_tmalign=True)
             evolution_reward_seconds += time.perf_counter() - score_started
             for index, record in enumerate(pending):
                 record["batch"] = proposal_batch.select_idxs([index])
@@ -1941,6 +1956,18 @@ class RayPPOTrainer:
                 f"MGPO fixed-step contract requires {expected_actor_rows} actor rows, got {len(final_records)}"
             )
         final_batch = DataProto.concat([record["batch"] for record in final_records])
+        # The survivors (8 anchors + 24 mutants) are re-scored with the full reward
+        # (decode + lddt + tm_align); the evolution passes above used a cheap
+        # lddt+token_acc surrogate only to decide which mutants survive.
+        score_started = time.perf_counter()
+        final_batch = self._score_mgpo_batch(final_batch, skip_tmalign=False)
+        evolution_reward_seconds += time.perf_counter() - score_started
+        # Log the FULL anchor reward (tm_align included) from the re-scored survivor
+        # batch; the ``raw_anchor``/``anchor`` snapshots above reflect the cheap
+        # lddt+token_acc evolution fitness.
+        anchor_idx = [i for i, rec in enumerate(final_records) if not rec["is_mutant"]]
+        if anchor_idx:
+            self._log_reward_component_snapshot(final_batch.select_idxs(anchor_idx), metrics, "anchor_full")
         output_group_sizes: dict[Any, int] = defaultdict(int)
         for group_id in final_batch.non_tensor_batch["uid"]:
             output_group_sizes[group_id] += 1

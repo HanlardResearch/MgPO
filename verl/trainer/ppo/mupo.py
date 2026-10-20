@@ -686,19 +686,21 @@ def select_batch_cluster_qd_population(
     if not selected:
         raise ValueError('batch-cluster QD received an empty candidate pool')
 
-    start_mean = (sum(parent_fitness) / len(parent_fitness)
-                  if initial_mean is None else float(initial_mean))
-    floor = max(start_mean - initial_mean_slack, fitness[selected[0]] - quality_slack)
+    # Diversity slots are filled from the top half (by fitness) of the still-unselected
+    # candidates.  A rank-based gate (instead of the old absolute ``best - quality_slack``
+    # floor) is scale-invariant, so the selection behaves identically whether the evolution
+    # fitness is the full reward (~1.0) or a cheap lddt+token_acc surrogate (~0.15).
     while len(selected) < population_size:
-        eligible = [
+        remaining = [
             index for index in range(len(paths))
-            if index not in selected and paths[index] not in selected_paths and fitness[index] >= floor
+            if index not in selected and paths[index] not in selected_paths
         ]
-        if not eligible:
-            eligible = [
-                index for index in range(len(paths))
-                if index not in selected and paths[index] not in selected_paths
-            ]
+        if remaining:
+            remaining.sort(key=lambda index: (-fitness[index], index))
+            keep = max(1, len(remaining) // 2)  # top 50%, never empty
+            eligible = remaining[:keep]
+        else:
+            eligible = []
         if eligible:
             choice = max(
                 eligible,
@@ -716,7 +718,7 @@ def select_batch_cluster_qd_population(
             choice = remaining[0] if remaining else selected[len(selected) % len(selected)]
         selected.append(choice)
 
-    return QDSelectionResult(selected_indices=tuple(selected), quality_floor=floor)
+    return QDSelectionResult(selected_indices=tuple(selected), quality_floor=fitness[selected[0]])
 
 
 def bit_density(path: Sequence[int]) -> float:

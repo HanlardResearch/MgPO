@@ -40,7 +40,12 @@ fi
 # same data on ai4sreason
 TRAIN_DATASET="${TRAIN_DATASET:-/mnt/shared-storage-user/ai4sreason/zhanghan2/datasets/minx_lca06_hitv11topP20v1.jsonl}"
 VAL_DATASET="${VAL_DATASET:-${ROOT}/data/val.jsonl}"
-REWARD_FILE="${REWARD_FILE:-${ROOT}/examples/mupo/dplm2_reward_c5p.py}"
+# 4B checkpoint 是 C5 格式（无 pLDDT token），27B 是 C5P 格式（DPLM2+pLDDT 配对）
+if [[ "${MODEL_SIZE}" == "4b" ]]; then
+  REWARD_FILE="${REWARD_FILE:-${ROOT}/examples/mupo/dplm2_reward.py}"
+else
+  REWARD_FILE="${REWARD_FILE:-${ROOT}/examples/mupo/dplm2_reward_c5p.py}"
+fi
 DPLM2_REWARD_PLUGIN_DIR="${DPLM2_REWARD_PLUGIN_DIR:-/mnt/shared-storage-user/ai4sreason/zhanghan2/test_esm/dplm/rest}"
 TOKPRO_ROOT="${TOKPRO_ROOT:-/mnt/shared-storage-user/ai4sreason/wangaoran/Tok-PRO}"
 DPLM_ROOT="${DPLM_ROOT:-${TOKPRO_ROOT}/external/dplm}"
@@ -56,13 +61,19 @@ VERL_CUSTOM_REWARD_TORCH_THREADS="${VERL_CUSTOM_REWARD_TORCH_THREADS:-1}"
 # Each reward worker scores lDDT and TM-align as two passes over its rows; the second pass reuses the
 # first pass's decoded structures only if the shared decode cache holds a whole worker chunk
 # (rows per reward worker plus reference structures).  32 made every structure decode twice.
-DPLM2_DECODE_CACHE_SIZE="${DPLM2_DECODE_CACHE_SIZE:-1024}"
+DPLM2_DECODE_CACHE_SIZE="${DPLM2_DECODE_CACHE_SIZE:-4096}"
 # torch.compile the DPLM2 structure decoder in each reward worker (examples/mupo/dplm2_reward.py).
 # Costs ~2.5 min of compilation per worker at the first scoring call and falls back to eager on any compile
 # error; set 0 for eager decoding.
 DPLM2_DECODE_COMPILE="${DPLM2_DECODE_COMPILE:-1}"
+# Share the torch inductor compile cache across pods: compile=1 pays the ~2.5min
+# warmup only once per code version, not on every fresh pod first step.
+TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR:-/mnt/shared-storage-user/ai4sreason/zhanghan2/.torch-inductor-cache}"
 # Batch decoding requires the matching plugins; the dedicated wrapper selects them.
-DPLM2_DECODE_BATCH_SIZE="${DPLM2_DECODE_BATCH_SIZE:-16}"
+# Batch decode chunk size for the structural reward.  Batch decode does not speed up
+# the colocated H200 path, but a modest chunk bounds peak memory (8 is the verified-safe
+# setting; 16 OOMed before empty_cache was added).
+DPLM2_DECODE_BATCH_SIZE="${DPLM2_DECODE_BATCH_SIZE:-8}"
 DPLM2_DECODE_MAX_PAIR_TOKENS="${DPLM2_DECODE_MAX_PAIR_TOKENS:-1000000}"
 VERL_REWARD_STRUCTURE_COST_POWER="${VERL_REWARD_STRUCTURE_COST_POWER:-0}"
 MGPO_INCREMENTAL_ANCHOR_RESCORE="${MGPO_INCREMENTAL_ANCHOR_RESCORE:-false}"
@@ -239,7 +250,7 @@ if [[ "${MODE}" == "--local" ]]; then
   export PYTHONPATH LD_LIBRARY_PATH PYTORCH_ALLOC_CONF
   export VERL_DISTRIBUTE_CUSTOM_REWARD_GPUS VERL_CUSTOM_REWARD_TORCH_THREADS VERL_REWARD_STRUCTURE_COST_POWER
   export MEGATRON_BRIDGE_WHEEL MODEL_OPT_WHEEL PULP_WHEEL
-  export TOKPRO_ROOT DPLM_ROOT DPLM2_REWARD_PLUGIN_DIR STRUCT_TOKENIZER TMALIGN_BIN DPLM2_DECODE_CACHE_SIZE DPLM2_DECODE_COMPILE DPLM2_DECODE_BATCH_SIZE DPLM2_DECODE_MAX_PAIR_TOKENS MGPO_INCREMENTAL_ANCHOR_RESCORE
+  export TOKPRO_ROOT DPLM_ROOT DPLM2_REWARD_PLUGIN_DIR STRUCT_TOKENIZER TMALIGN_BIN DPLM2_DECODE_CACHE_SIZE DPLM2_DECODE_COMPILE TORCHINDUCTOR_CACHE_DIR DPLM2_DECODE_BATCH_SIZE DPLM2_DECODE_MAX_PAIR_TOKENS MGPO_INCREMENTAL_ANCHOR_RESCORE
   export PAD_BSHD_TO_MINIBATCH_MAX MGPO_NARROW_OLD_LOG_PROB MGPO_VERIFY_OLD_LOG_PROB_ROWS DPLM2_FUSED_STRUCT DPLM2_LDDT_DEVICE DPLM2_STAGE_TIMING
   export TRAIN_BATCH_SIZE VAL_BATCH_SIZE VAL_MAX_SAMPLES TOTAL_TRAINING_STEPS MAX_RESPONSE_LENGTH FSDP_SIZE TP PP GEN_TP GPU_PER_NODE NNODES REPLICAS REWARD_WORKERS USE_MEGATRON_FSDP RAY_PORT RAY_TEMP_DIR RAY_NUM_CPUS RJOB_HOST_NETWORK TRAINER_USE_V1 TRAINER_MODE CHECKPOINT_SAVE_CONTENTS
   export ROLLOUT_N MICRO_BATCH PPO_MINI_BATCH_SIZE BALANCE_BATCH PPO_MAX_TOKEN_LEN_PER_GPU LOG_PROB_MAX_TOKEN_LEN_PER_GPU
@@ -298,7 +309,7 @@ rjob submit --name="${JOB_NAME}" --gpu="${GPU_PER_NODE}" -P "${REPLICAS}" --cpu=
   -e CUDA_VISIBLE_DEVICES="${CUDA_DEVICE_LIST}" -e RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES="${RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES}" \
   -e DPLM2_REWARD_PLUGIN_DIR="${DPLM2_REWARD_PLUGIN_DIR}" -e STRUCT_TOKENIZER="${STRUCT_TOKENIZER}" -e TMALIGN_BIN="${TMALIGN_BIN}" \
   -e DPLM2_DECODE_ONLY_STUB_ESM="${DPLM2_DECODE_ONLY_STUB_ESM:-1}" -e DPLM2_REWARD_EAGER_INIT="${DPLM2_REWARD_EAGER_INIT:-1}" -e REF_MODE="${REF_MODE:-gt_decode}" \
-  -e DPLM2_DECODE_CACHE_SIZE="${DPLM2_DECODE_CACHE_SIZE}" -e DPLM2_DECODE_COMPILE="${DPLM2_DECODE_COMPILE}" -e DPLM2_DECODE_BATCH_SIZE="${DPLM2_DECODE_BATCH_SIZE}" -e DPLM2_DECODE_MAX_PAIR_TOKENS="${DPLM2_DECODE_MAX_PAIR_TOKENS}" -e DPLM2_TMALIGN_WORKERS="${DPLM2_TMALIGN_WORKERS:-8}" \
+  -e DPLM2_DECODE_CACHE_SIZE="${DPLM2_DECODE_CACHE_SIZE}" -e DPLM2_DECODE_COMPILE="${DPLM2_DECODE_COMPILE}" -e DPLM2_DECODE_BATCH_SIZE="${DPLM2_DECODE_BATCH_SIZE}" -e DPLM2_DECODE_MAX_PAIR_TOKENS="${DPLM2_DECODE_MAX_PAIR_TOKENS}" -e DPLM2_TMALIGN_WORKERS="${DPLM2_TMALIGN_WORKERS:-16}" -e TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR}" \
   -e VERL_DISTRIBUTE_CUSTOM_REWARD_GPUS="${VERL_DISTRIBUTE_CUSTOM_REWARD_GPUS}" \
   -e VERL_CUSTOM_REWARD_TORCH_THREADS="${VERL_CUSTOM_REWARD_TORCH_THREADS}" -e VERL_REWARD_STRUCTURE_COST_POWER="${VERL_REWARD_STRUCTURE_COST_POWER}" -e MGPO_INCREMENTAL_ANCHOR_RESCORE="${MGPO_INCREMENTAL_ANCHOR_RESCORE}" \
   -e PAD_BSHD_TO_MINIBATCH_MAX="${PAD_BSHD_TO_MINIBATCH_MAX}" -e MGPO_NARROW_OLD_LOG_PROB="${MGPO_NARROW_OLD_LOG_PROB}" -e MGPO_VERIFY_OLD_LOG_PROB_ROWS="${MGPO_VERIFY_OLD_LOG_PROB_ROWS}" \
@@ -329,7 +340,7 @@ rjob submit --name="${JOB_NAME}" --gpu="${GPU_PER_NODE}" -P "${REPLICAS}" --cpu=
     export CUDA_VISIBLE_DEVICES RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES RAY_PORT RAY_TEMP_DIR RAY_NUM_CPUS
     export RAY_IFACE
     export TOKPRO_ROOT DPLM_ROOT DPLM2_REWARD_PLUGIN_DIR STRUCT_TOKENIZER TMALIGN_BIN
-    export DPLM2_DECODE_ONLY_STUB_ESM DPLM2_REWARD_EAGER_INIT REF_MODE DPLM2_DECODE_CACHE_SIZE DPLM2_DECODE_COMPILE DPLM2_DECODE_BATCH_SIZE DPLM2_DECODE_MAX_PAIR_TOKENS
+    export DPLM2_DECODE_ONLY_STUB_ESM DPLM2_REWARD_EAGER_INIT REF_MODE DPLM2_DECODE_CACHE_SIZE DPLM2_DECODE_COMPILE TORCHINDUCTOR_CACHE_DIR DPLM2_DECODE_BATCH_SIZE DPLM2_DECODE_MAX_PAIR_TOKENS
     export VERL_DISTRIBUTE_CUSTOM_REWARD_GPUS VERL_CUSTOM_REWARD_TORCH_THREADS VERL_REWARD_STRUCTURE_COST_POWER
     export MGPO_MUTATION_WORKERS MGPO_INCREMENTAL_ANCHOR_RESCORE
     export MGPO_NARROW_OLD_LOG_PROB MGPO_VERIFY_OLD_LOG_PROB_ROWS DPLM2_FUSED_STRUCT DPLM2_LDDT_DEVICE DPLM2_STAGE_TIMING
@@ -557,6 +568,7 @@ PY
         actor_rollout_ref.actor.optim.lr="${LR_MAX}" actor_rollout_ref.actor.optim.lr_warmup_steps="${LR_WARMUP_STEPS}" actor_rollout_ref.actor.use_torch_compile=false \
         actor_rollout_ref.actor.megatron.tensor_model_parallel_size="${TP}" actor_rollout_ref.actor.megatron.pipeline_model_parallel_size="${PP}" \
         actor_rollout_ref.actor.megatron.use_mbridge=true actor_rollout_ref.actor.megatron.vanilla_mbridge=false actor_rollout_ref.actor.megatron.use_megatron_fsdp="${USE_MEGATRON_FSDP:-false}" \
+        actor_rollout_ref.actor.megatron.param_offload="${ACTOR_PARAM_OFFLOAD:-false}" actor_rollout_ref.actor.megatron.grad_offload="${ACTOR_GRAD_OFFLOAD:-false}" actor_rollout_ref.actor.megatron.optimizer_offload="${ACTOR_OPTIMIZER_OFFLOAD:-false}" \
         ++actor_rollout_ref.actor.megatron.override_transformer_config.gradient_accumulation_fusion=false \
         actor_rollout_ref.ref.strategy=megatron actor_rollout_ref.ref.log_prob_use_dynamic_bsz=true actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu="${MICRO_BATCH}" \
         actor_rollout_ref.ref.log_prob_max_token_len_per_gpu="${LOG_PROB_MAX_TOKEN_LEN_PER_GPU}" \

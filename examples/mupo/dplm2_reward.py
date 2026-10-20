@@ -324,7 +324,8 @@ class _StructuralScorers:
         return lddt[0], tm_align[0], available
 
     def score_batch(
-        self, completions: Sequence[str], targets: Sequence[str], extras: Sequence[dict[str, Any]]
+        self, completions: Sequence[str], targets: Sequence[str], extras: Sequence[dict[str, Any]],
+        skip_tmalign: bool = False,
     ) -> tuple[list[float], list[float], float]:
         if not self.available or self.lddt is None or self.tm_align is None:
             zeros = [0.0] * len(completions)
@@ -349,7 +350,7 @@ class _StructuralScorers:
             with self._decode_request():
                 structural_ok = True
                 scored = False
-                if use_fused:
+                if use_fused and not skip_tmalign:
                     # One prep pass, chunked decode, TM-align overlapped with decode.
                     try:
                         lddt_raw, tm_raw = fused(self.lddt, self.tm_align, list(completions), **kwargs)
@@ -377,16 +378,20 @@ class _StructuralScorers:
                             ) from exc
                         structural_ok = False
                         lddt = [0.0] * len(completions)
-                    try:
-                        tm_align = [float(value) for value in self.tm_align(list(completions), **kwargs)]
-                    except Exception as exc:
-                        print(f"[dplm2_reward] tm_align failure: {type(exc).__name__}: {exc}", file=sys.stderr)
-                        if _env_enabled("DPLM2_FAIL_ON_STRUCTURAL_ERROR", True):
-                            raise RuntimeError(
-                                "DPLM2 TM-align scoring failed; refusing to record an invalid zero reward"
-                            ) from exc
-                        structural_ok = False
+                    if skip_tmalign:
+                        # Cheap evolution surrogate: skip the external TMalign subprocess entirely.
                         tm_align = [0.0] * len(completions)
+                    else:
+                        try:
+                            tm_align = [float(value) for value in self.tm_align(list(completions), **kwargs)]
+                        except Exception as exc:
+                            print(f"[dplm2_reward] tm_align failure: {type(exc).__name__}: {exc}", file=sys.stderr)
+                            if _env_enabled("DPLM2_FAIL_ON_STRUCTURAL_ERROR", True):
+                                raise RuntimeError(
+                                    "DPLM2 TM-align scoring failed; refusing to record an invalid zero reward"
+                                ) from exc
+                            structural_ok = False
+                            tm_align = [0.0] * len(completions)
                 t_scored = time.perf_counter()
             # Leaving _decode_request() returns cached CUDA blocks; time it separately.
             t_end = time.perf_counter()
@@ -462,6 +467,7 @@ def compute_score_batch(data_source, solution_str, ground_truth, extra_info=None
     completions = [_text(value) for value in solution_str]
     targets_text = [_text(value) for value in ground_truth]
     extras = [dict(value or {}) for value in (extra_info or [{} for _ in completions])]
+    skip_tmalign = bool(extras[0].get("_skip_tmalign")) if extras else False
     # Responses must contain a complete C5/C5P structure block.  ``gts`` may
     # be a raw token string, so it keeps _gt_ids' raw-string fallback.
     predictions = [_response_ids(value) for value in completions]
@@ -472,7 +478,8 @@ def compute_score_batch(data_source, solution_str, ground_truth, extra_info=None
     token_match_counts = [_token_match_count(pred, target) for pred, target in zip(predictions, targets)]
     token_overlaps = [_token_overlap(pred, target) for pred, target in zip(predictions, targets)]
     format_scores = [_format_score(pred, target) for pred, target in zip(predictions, targets)]
-    lddt_values, tm_values, structural_available = _STRUCTURAL.score_batch(completions, targets_text, extras)
+    lddt_values, tm_values, structural_available = _STRUCTURAL.score_batch(
+        completions, targets_text, extras, skip_tmalign=skip_tmalign)
     weights = _weights()
     results = []
     for pred, target, token_acc, token_match_count, token_overlap, format_score, lddt_ca, tm_align, length_match, block_count in zip(
