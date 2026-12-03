@@ -8,4 +8,4 @@ tensorboard
 torchdata
 TransferQueue==0.1.8
 pytest>=8.0
-ruff>=0.9
+ruff>=0.16.6
